@@ -47,6 +47,13 @@ KEYWORDS_CARGO_FORTE = [
     "Edge AI Engineer",
     "Computer Vision Engineer",
     "IoT Engineer",
+    "Python Developer",
+    "Desenvolvedor Python",
+    "AI Engineer",
+    "Engenheiro de IA",
+    "Machine Learning Engineer",
+    "Tradutor Técnico",
+    "Technical Translator",
     # Estágio / Início de carreira em áreas correlatas
     "Estágio em Sistemas Embarcados",
     "Estágio em Telecomunicações",
@@ -100,9 +107,18 @@ QUALIFICADORES_DADOS = [
     "edge ai",
     "tinyml",
     "deep learning",
+    "machine learning",
+    "ia",
+    "ai",
+    "llm",
+    "rag",
     "python",
     "fpga",
     "vhdl",
+    "traducao",
+    "translation",
+    "localization",
+    "localizacao",
 ]
 
 # Ferramenta que aparece como núcleo do título.
@@ -165,9 +181,14 @@ QUALIFICADORES_CARGO = [
     "freelance",
     "freelancer",
     "contractor",
+    "tradutor",
+    "translator",
+    "localization",
+    "annotator",
 ]
 
 # Palavras que eliminam a vaga imediatamente (evita suporte operacional, vendas, etc.)
+# Nota: "sdr" removido porque colide com Software Defined Radio (Telecom/RF).
 PALAVRAS_EXCLUSAO = [
     "suporte",
     "helpdesk",
@@ -175,7 +196,8 @@ PALAVRAS_EXCLUSAO = [
     "service desk",
     "comercial",
     "vendas",
-    "sdr",
+    "sdr vendas",
+    "sales development representative",
     "bdr",
     "marketing",
     "design grafico",
@@ -336,29 +358,24 @@ MERCADOS_REMOTO_ACEITOS = ["Brasil"]
 
 INTERVALO_MINUTOS = int(os.getenv("INTERVALO_MINUTOS", 180))
 
-# Digest ranqueado: vaga com Job.pontuar_relevancia() >= este
-# limiar notifica na hora (score 6, 7, 8, 9, 10); abaixo disso, vai pro digest diário.
-LIMIAR_DIGEST_IMEDIATO = int(os.getenv("LIMIAR_DIGEST_IMEDIATO", 6))
+# Sistema de Temperatura (0–100):
+# - >= 45 (Morna+) entra no banco e nos digests (08:30 e 19:30 BRT).
+# - < 45 (Fria) é arquivada silenciosamente no banco (sem notificar).
+# - Bicos >= 55 notificam imediatamente durante o ciclo periódico.
+LIMIAR_TEMPERATURA_MINIMA = int(os.getenv("LIMIAR_TEMPERATURA_MINIMA", 45))
+LIMIAR_BICO_IMEDIATO = int(os.getenv("LIMIAR_BICO_IMEDIATO", 55))
+LIMIAR_DIGEST_IMEDIATO = int(os.getenv("LIMIAR_DIGEST_IMEDIATO", 68))
 
-# Hora UTC a partir da qual o digest diário pode sair (uma vez por perfil,
-# por dia — ver _enviar_digest_diario em main.py). A regra é "ainda não
-# enviei hoje E já passou desta hora", então o digest sai no PRIMEIRO ciclo
-# do dia UTC que TERMINAR depois dela — não numa janela exata de 1 hora,
-# que era o que impedia o disparo de acontecer (o ciclo dura ~80 min e
-# nunca terminava dentro da janela).
-#
-# 9 UTC: o ciclo que começa às 09:00 UTC termina por volta das 10:20 UTC =
-# 07:20 em Brasília (UTC-3). Escolhido pela usuária: chega de manhã, com a
-# lista do dia anterior pronta pra revisar, em vez de de madrugada.
-#
-# Era 0 (= ~22h20 de Brasília), mas esse valor nunca foi uma escolha de
-# verdade — ficou assim desde que o recurso foi escrito e nunca chegou a
-# funcionar, então nunca houve como perceber que horário dava na prática.
-#
-# Se o ciclo das 09:00 falhar num dia, o das 12:00 (13:20 UTC) manda — a
-# regra é "já passou de 9", não "é exatamente 9", então qualquer ciclo
-# seguinte do mesmo dia UTC serve de recuperação.
-DIGEST_HORA_UTC = 9
+# Horários BRT (UTC-3) dos dois digests diários (Top 10 das últimas 24h)
+DIGEST_MANHA_BRT = (8, 30)
+DIGEST_NOITE_BRT = (19, 30)
+DIGEST_HORA_UTC = 11  # mantido para compatibilidade legada (08:30 BRT ~ 11:30 UTC)
+
+# Retenção máxima de mensagens no chat do Telegram (limpeza automática a cada N dias)
+LIMPAR_CHAT_DIAS = int(os.getenv("LIMPAR_CHAT_DIAS", 30))
+
+# Modalidades aceitas no perfil Brasil (Remoto nacional + Híbrido/Presencial no Ceará)
+MODALIDADES_ACEITAS_BR = ["Remoto", "Híbrido", "Presencial", ""]
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")

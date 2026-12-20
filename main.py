@@ -1,12 +1,22 @@
-
 import argparse
 import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from core.config import DIGEST_HORA_UTC, INTERVALO_MINUTOS, LIMIAR_DIGEST_IMEDIATO
+from core.config import (
+    DIGEST_HORA_UTC,
+    DIGEST_MANHA_BRT,
+    DIGEST_NOITE_BRT,
+    INTERVALO_MINUTOS,
+    LIMIAR_BICO_IMEDIATO,
+    LIMIAR_TEMPERATURA_MINIMA,
+    LIMPAR_CHAT_DIAS,
+)
+from core.job import _normalizar
+from core.logger import get_logger
+from core.perfis import FREQUENCIA_ALTA, PERFIS, Perfil
 from database.database import (
     BancoVazioSuspeito,
     definir_metadado,
@@ -14,69 +24,59 @@ from database.database import (
     ja_vista,
     marcar_digest_enviado,
     obter_metadado,
+    obter_top_vagas_ultimas_24h,
     obter_vagas_pendentes_digest,
     salvar_vaga,
 )
 from notifier.telegram import (
     enviar_digest,
+    enviar_digest_24h,
     enviar_mensagem,
+    limpar_chat_telegram,
     notificar_vaga,
     notificar_vaga_exploratoria,
     processar_feedback_pendente,
 )
-from core.perfis import FREQUENCIA_ALTA, PERFIS, Perfil
-from core.job import _normalizar
+from scrapers.linkedin import verificar_detalhe_linkedin
 from utils.filtro import filtrar_vagas
-from core.logger import get_logger
 
 logger = get_logger()
+
+_FUSO_BRT = timezone(timedelta(hours=-3))
+_MAX_VERIFICACOES_LINKEDIN_CICLO = 25
 
 
 def _fontes_baixa_frequencia_ja_rodaram_hoje(perfil: Perfil) -> bool:
     chave = f"baixa_frequencia_ultimo_dia_{perfil.chave}"
-    return obter_metadado(chave) == date.today().isoformat()
+    return obter_metadado(chave) == datetime.now(timezone.utc).date().isoformat()
 
 
-# Não é mais uma lista fixa construída uma vez: os scrapers recebem só o
-# BLOCO de termos do ciclo atual (ver _proximo_bloco_termos), e a lista de
-# QUAIS fontes entram também varia por ciclo (fonte de baixa frequência só
-# entra na primeira execução do dia) — então precisam ser (re)criados a
-# cada ciclo, não guardados numa constante de módulo. Cada perfil tem sua
-# própria chave de metadados (sufixo perfil.chave), pra rodar dois perfis
-# na mesma execução sem um pisar na cadência do outro.
 def _construir_scrapers(perfil: Perfil, termos_busca: list[str]):
     rodar_baixa_frequencia = not _fontes_baixa_frequencia_ja_rodaram_hoje(perfil)
 
     scrapers = [
-        definicao.classe(termos_busca=termos_busca, **definicao.kwargs_extras)
+        definicao.classe(
+            termos_busca=(
+                definicao.termos_override
+                if definicao.termos_override is not None
+                else termos_busca
+            ),
+            **definicao.kwargs_extras,
+        )
         for definicao in perfil.definicao_scrapers
         if definicao.frequencia == FREQUENCIA_ALTA or rodar_baixa_frequencia
     ]
 
     if rodar_baixa_frequencia:
-        # Marca ANTES de rodar (não depois): mesmo que uma fonte de baixa
-        # frequência falhe nesse ciclo, ela "rodou" no sentido de já ter
-        # sido tentada hoje — não deve ser tentada de novo no ciclo
-        # seguinte só porque deu erro. Falha individual já é tratada e
-        # logada normalmente em ciclo_de_busca(), como qualquer scraper.
-        definir_metadado(f"baixa_frequencia_ultimo_dia_{perfil.chave}", date.today().isoformat())
+        definir_metadado(
+            f"baixa_frequencia_ultimo_dia_{perfil.chave}",
+            datetime.now(timezone.utc).date().isoformat(),
+        )
 
     return scrapers
 
 
 def _proximo_bloco_termos(perfil: Perfil) -> list[str]:
-    """Rodízio: cada ciclo pega um BLOCO fixo (perfil.termos_por_ciclo) de
-    perfil.termos_busca, começando de onde o ciclo anterior parou, e avança
-    — volta pro início quando chega no fim da lista. A posição fica salva
-    no jobs.db (tabela metadados, chave com sufixo do perfil — dois perfis
-    rotacionam de forma independente), então sobrevive entre execuções do
-    GitHub Actions (cada run é uma máquina nova).
-
-    Isso é o que desacopla custo por ciclo do tamanho da lista de termos:
-    lista grande leva mais ciclos pra cobrir tudo, mas cada ciclo individual
-    continua custando o mesmo. Sem isso, dobrar a lista de termos dobrava o
-    tempo de TODO ciclo.
-    """
     total = len(perfil.termos_busca)
     if total == 0:
         return []
@@ -85,44 +85,22 @@ def _proximo_bloco_termos(perfil: Perfil) -> list[str]:
 
     chave_offset = f"termos_offset_{perfil.chave}"
     offset_salvo = obter_metadado(chave_offset)
-    # % total protege contra a lista ter encolhido desde o último ciclo
-    # (termo removido do config.py) — sem isso, um offset salvo maior que o
-    # tamanho atual da lista quebraria o acesso por índice abaixo.
     offset = int(offset_salvo) % total if offset_salvo else 0
 
     bloco = [perfil.termos_busca[(offset + i) % total] for i in range(tamanho_bloco)]
-
     definir_metadado(chave_offset, str((offset + tamanho_bloco) % total))
-
     return bloco
 
 
 def _enviar_heartbeat_diario(
     perfil: Perfil, total_novas: int, scrapers_com_problema: list[str], total_fontes: int
 ):
-    """No máximo 1 mensagem por dia (por perfil) confirmando que o ciclo
-    rodou.
-
-    O alerta de saúde só dispara quando ≥50% das fontes falha — mas se o
-    workflow parar de rodar por completo (cron desabilitado pelo GitHub
-    Actions por inatividade do repositório, erro de config, etc.), não
-    existe ALERTA NENHUM disso: silêncio no Telegram fica idêntico a "rodou
-    e não achou vaga nova". O heartbeat fecha essa lacuna — se ele parar de
-    chegar um dia, o problema é o workflow não estar rodando, não a busca
-    não ter achado nada. Por perfil: silêncio só do perfil Internacional
-    (por exemplo) fica visível mesmo com o perfil Brasil rodando normal.
-
-    A data do último envio fica salva no próprio jobs.db (tabela
-    metadados), então sobrevive entre execuções do GitHub Actions (cada
-    run é uma máquina nova) e não manda duplicado se o workflow rodar mais
-    de uma vez no mesmo dia (cron normal ou workflow_dispatch manual).
-    """
     chave = f"heartbeat_ultimo_dia_{perfil.chave}"
-    hoje = date.today().isoformat()
-    if obter_metadado(chave) == hoje:
+    hoje_utc = datetime.now(timezone.utc).date().isoformat()
+    if obter_metadado(chave) == hoje_utc:
         return
 
-    hora_brasilia = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    hora_brt = datetime.now(_FUSO_BRT).strftime("%H:%M BRT")
     if scrapers_com_problema:
         status = f"{len(scrapers_com_problema)}/{total_fontes} fonte(s) com problema"
     else:
@@ -130,79 +108,78 @@ def _enviar_heartbeat_diario(
 
     enviar_mensagem(
         f"💓 <b>JobRadar {perfil.nome} ativo</b>\n\n"
-        f"Confirmação diária: o ciclo rodou agora ({hora_brasilia}, {status}). "
+        f"Confirmação diária: o ciclo rodou agora ({hora_brt}, {status}). "
         f"{total_novas} vaga(s) nova(s) neste ciclo.\n\n"
         "Se essa mensagem parar de chegar, o workflow parou de rodar — "
         "não que faltou vaga."
     )
-    definir_metadado(chave, hoje)
+    definir_metadado(chave, hoje_utc)
+
+
+def _slot_digest_atual(agora_brt: datetime) -> tuple[str, str] | None:
+    """Determina qual janela de digest está aberta no horário BRT atual:
+    - 'manha': 08:30–19:29 BRT
+    - 'noite': >= 19:30 BRT
+    Retorna (chave_slot, titulo_periodo) ou None se ainda antes de 08:30 BRT.
+    """
+    minutos_atuais = agora_brt.hour * 60 + agora_brt.minute
+    minutos_manha = DIGEST_MANHA_BRT[0] * 60 + DIGEST_MANHA_BRT[1]
+    minutos_noite = DIGEST_NOITE_BRT[0] * 60 + DIGEST_NOITE_BRT[1]
+
+    if minutos_atuais >= minutos_noite:
+        return "noite", "Digest Fim do Dia (19h30)"
+    if minutos_atuais >= minutos_manha:
+        return "manha", "Digest da Manhã (08h30)"
+    return None
+
+
+def _enviar_digest_24h():
+    """Envia até 2 digests por dia em BRT (08h30 e 19h30) com o Top 10 das
+    últimas 24h dividido em Vagas Permanentes e Bicos & Projetos."""
+    agora_brt = datetime.now(_FUSO_BRT)
+    slot_info = _slot_digest_atual(agora_brt)
+    if slot_info is None:
+        return
+
+    slot, titulo_periodo = slot_info
+    hoje_brt = agora_brt.date().isoformat()
+    chave = f"digest_{slot}_ultimo_dia"
+    if obter_metadado(chave) == hoje_brt:
+        return
+
+    top = obter_top_vagas_ultimas_24h(limite=10, temperatura_minima=LIMIAR_TEMPERATURA_MINIMA)
+    permanentes = top.get("permanente") or []
+    bicos = top.get("bico") or []
+
+    if not permanentes and not bicos:
+        definir_metadado(chave, hoje_brt)
+        return
+
+    if enviar_digest_24h(permanentes, bicos, titulo_periodo=titulo_periodo):
+        definir_metadado(chave, hoje_brt)
+        logger.info(
+            f"[Digest 24h] {titulo_periodo} enviado: "
+            f"{len(permanentes)} permanente(s) + {len(bicos)} bico(s)."
+        )
+    else:
+        logger.warning(
+            f"[Digest 24h] Falha ao enviar {titulo_periodo} — tenta novamente no próximo ciclo."
+        )
 
 
 def _enviar_digest_diario(perfil: Perfil):
-    """No máximo 1 digest por dia (por perfil) — ver item 08. Junta tudo
-    que ficou digest_pendente=1 desde o último envio (pode ser de vários
-    ciclos de 3h) e manda ranqueado, melhor primeiro.
-
-    Disparo: no ciclo cujo horário UTC bate com DIGEST_HORA_UTC (0 =
-    meia-noite UTC = 21h em Brasília) — o cron já passa por essa hora
-    exata todo dia, não precisa de agendamento à parte. Mesma lógica de
-    "só uma vez por dia" do heartbeat (data salva em metadados), mas com
-    um reforço: se por qualquer motivo o ciclo exato de DIGEST_HORA_UTC
-    falhar/pular um dia inteiro, manda no primeiro ciclo depois de 24h
-    sem envio — não deixa a fila crescer indefinidamente esperando um
-    horário exato que pode não voltar a bater certo (ex: workflow atrasado
-    pelo GitHub Actions naquele dia).
-    """
+    """Compatibilidade para disparo legado por perfil (usado em testes)."""
     chave = f"digest_ultimo_dia_{perfil.chave}"
     agora = datetime.now(timezone.utc)
-    # Dia em UTC, não date.today() (que é o dia LOCAL da máquina). A hora
-    # comparada logo abaixo é UTC; misturar os dois dava resultado
-    # diferente rodando no GitHub Actions (UTC) e na máquina da usuária
-    # (UTC-3) — no Brasil, entre 21h e meia-noite o "hoje" local já é o
-    # dia anterior ao "hoje" UTC.
     hoje = agora.date()
 
     if obter_metadado(chave) == hoje.isoformat():
         return
-
-    # MEDIDO em produção: o digest NUNCA foi enviado. Prova direta — a
-    # tabela metadados do jobs.db de produção tem heartbeat_ultimo_dia_*
-    # (das duas chaves, atualizadas), e nenhum digest_ultimo_dia_*. O
-    # heartbeat é disparado na linha ANTERIOR a esta função, no mesmo
-    # ciclo: se ele chega e o digest não, a diferença é a condição de
-    # horário. Resultado: 408 vagas presas na fila, acumulando desde que o
-    # recurso existe, sem nunca chegar no Telegram.
-    #
-    # Eram duas causas somadas:
-    #
-    # 1. "agora.hour == DIGEST_HORA_UTC" exige que o ciclo TERMINE dentro
-    #    de uma janela de 1 hora. Mas o cron só COMEÇA às 00:00 UTC e o
-    #    ciclo dura ~80 min (medido pelos commits do robô: a execução das
-    #    00:00 commitou às 02:14). Quando esta função roda, já é 1h ou 2h
-    #    — a janela nunca está aberta.
-    #
-    # 2. A rede de segurança para o caso acima ("se pular um dia, manda no
-    #    ciclo seguinte") exigia ultimo_envio_str is not None, ou seja, um
-    #    envio anterior registrado. Como nunca houve o primeiro, ela nunca
-    #    ligava: dependia exatamente daquilo que deveria consertar.
-    #
-    # A regra agora é "ainda não enviei hoje E já passou da hora
-    # configurada" em vez de "a hora é exatamente X". Isso cobre os dois
-    # casos de uma vez, sem precisar da rede de segurança separada: o
-    # digest sai no PRIMEIRO ciclo do dia UTC que terminar depois de
-    # DIGEST_HORA_UTC, independente de quanto o ciclo demorou ou de o
-    # GitHub Actions ter atrasado o agendamento. Com DIGEST_HORA_UTC = 0,
-    # é o primeiro ciclo de cada dia UTC (~22h de Brasília).
-    #
-    # Continua no máximo 1 por dia: o metadado só é gravado depois do
-    # envio confirmado, e a checagem acima corta o resto do dia.
     if agora.hour < DIGEST_HORA_UTC:
         return
 
     vagas_pendentes = obter_vagas_pendentes_digest(perfil.chave)
     if not vagas_pendentes:
-        # Marca mesmo sem vaga nenhuma — senão o "atrasado" acima dispara
-        # todo ciclo seguinte até aparecer alguma vaga pendente de novo.
         definir_metadado(chave, hoje.isoformat())
         return
 
@@ -211,13 +188,119 @@ def _enviar_digest_diario(perfil: Perfil):
         definir_metadado(chave, hoje.isoformat())
         logger.info(f"[{perfil.nome}] Digest diário enviado: {len(vagas_pendentes)} vaga(s).")
     else:
-        # Não marca metadado nem limpa a fila — tenta de novo no próximo
-        # ciclo (ver enviar_digest/marcar_digest_enviado: preferir duplicar
-        # a perder vaga).
         logger.warning(
             f"[{perfil.nome}] Falha ao enviar digest diário ({len(vagas_pendentes)} vaga(s) "
             "pendentes) - tenta de novo no próximo ciclo."
         )
+
+
+def _verificar_limpeza_chat_30_dias():
+    """Executa limpeza automática do chat do Telegram a cada LIMPAR_CHAT_DIAS dias."""
+    chave = "limpeza_chat_ultima_data"
+    hoje = datetime.now(timezone.utc).date()
+    ultima_str = obter_metadado(chave)
+    if not ultima_str:
+        definir_metadado(chave, hoje.isoformat())
+        return
+
+    try:
+        ultima = date.fromisoformat(ultima_str)
+    except ValueError:
+        definir_metadado(chave, hoje.isoformat())
+        return
+
+    if (hoje - ultima).days >= LIMPAR_CHAT_DIAS:
+        res = limpar_chat_telegram()
+        definir_metadado(chave, hoje.isoformat())
+        logger.info(
+            f"[Telegram] Limpeza periódica ({LIMPAR_CHAT_DIAS}d): "
+            f"{res['deletadas']} apagada(s), {res['expiradas']} expirada(s)."
+        )
+
+
+def _processar_candidata(
+    vaga,
+    regras,
+    perfil: Perfil,
+    exploratoria: bool,
+    vistos_ids: set[str],
+    vistos_chaves: set[str],
+    estado_linkedin: dict,
+) -> bool:
+    """Dedup, verificação de detalhe do LinkedIn, roteamento por temperatura e
+    envio imediato apenas para bicos. Retorna True se contabilizada como nova."""
+    empresa_norm = _normalizar(vaga.empresa or "")
+    empresa_valida = empresa_norm not in ("", "nao informado", "confidencial", "empresa confidencial")
+
+    if vaga.id in vistos_ids:
+        return False
+    if empresa_valida and vaga.chave_secundaria in vistos_chaves:
+        return False
+    if ja_vista(vaga):
+        vistos_ids.add(vaga.id)
+        if empresa_valida:
+            vistos_chaves.add(vaga.chave_secundaria)
+        return False
+
+    # Verifica o detalhe real de vagas LinkedIn candidatas antes de salvar/notificar
+    # para barrar falsos "Remoto" (f_WT=2) que na descrição são Híbrido/Presencial.
+    if (
+        vaga.site.startswith("LinkedIn")
+        and not vaga.modalidade_verificada
+        and not estado_linkedin["rate_limited"]
+        and estado_linkedin["verificacoes"] < _MAX_VERIFICACOES_LINKEDIN_CICLO
+    ):
+        status = verificar_detalhe_linkedin(vaga)
+        estado_linkedin["verificacoes"] += 1
+        if status == "rate_limit":
+            estado_linkedin["rate_limited"] = True
+        else:
+            time.sleep(1.0)
+
+        if not vaga.combina_com(regras):
+            logger.info(
+                f"[{perfil.nome}] Descartada após verificação de detalhe "
+                f"({vaga.modalidade or 'Sem modalidade'}): {vaga.titulo}"
+            )
+            return False
+
+        temp = vaga.calcular_temperatura(regras)
+        vaga.temperatura_detalhe = temp
+        vaga.relevancia = temp.score
+        vaga.motivo = vaga.motivo_aprovacao(regras)
+
+    vistos_ids.add(vaga.id)
+    if empresa_valida:
+        vistos_chaves.add(vaga.chave_secundaria)
+
+    # Oferta fria (< 45/100): arquiva silenciosamente no banco para não reprocessar.
+    if vaga.relevancia < LIMIAR_TEMPERATURA_MINIMA:
+        salvar_vaga(vaga, perfil_chave=perfil.chave, digest_pendente=False, exploratoria=exploratoria)
+        return False
+
+    # Regra de notificação imediata: apenas BICOS notificam na hora durante o ciclo;
+    # posições permanentes são salvas para os digests de 08h30 e 19h30 BRT.
+    if vaga.categoria_oferta == "bico":
+        if vaga.relevancia >= LIMIAR_BICO_IMEDIATO and not vaga.publicacao_antiga:
+            enviou = notificar_vaga_exploratoria(vaga) if exploratoria else notificar_vaga(vaga)
+            if not enviou:
+                logger.warning(
+                    f"[{perfil.nome}] Falha ao notificar bico '{vaga.titulo}' - "
+                    "não salvo, tenta no próximo ciclo."
+                )
+                return False
+            logger.info(f"[{perfil.nome}] Novo bico ({vaga.relevancia}/100): {vaga.titulo} - {vaga.empresa}")
+        else:
+            logger.info(f"[{perfil.nome}] Bico salvo p/ digest ({vaga.relevancia}/100): {vaga.titulo}")
+        salvar_vaga(vaga, perfil_chave=perfil.chave, digest_pendente=True, exploratoria=exploratoria)
+    else:
+        salvar_vaga(vaga, perfil_chave=perfil.chave, digest_pendente=True, exploratoria=exploratoria)
+        logger.info(
+            f"[{perfil.nome}] Nova posição salva p/ digest ({vaga.relevancia}/100): "
+            f"{vaga.titulo} - {vaga.empresa}"
+        )
+
+    return True
 
 
 def ciclo_de_busca(perfil: Perfil):
@@ -234,16 +317,9 @@ def ciclo_de_busca(perfil: Perfil):
     )
     scrapers = _construir_scrapers(perfil, termos_do_ciclo)
 
-    # A parte lenta (abrir navegador, navegar, esperar seletor) roda em
-    # paralelo aqui. Tudo que segue (filtrar, checar dedup, notificar,
-    # salvar) continua rodando só na thread principal, um scraper de cada
-    # vez, conforme a future dele termina — nunca duas threads escrevendo
-    # no SQLite ou chamando o Telegram ao mesmo tempo. Cada scraper já é
-    # auto-contido (cria e fecha seu(s) próprio(s) browser(s) Playwright
-    # dentro de buscar_vagas()), então dá pra rodar vários ao mesmo tempo em
-    # threads sem risco — nenhum compartilha Browser/Page com outro.
     vistos_no_ciclo_ids: set[str] = set()
     vistos_no_ciclo_chaves: set[str] = set()
+    estado_linkedin = {"verificacoes": 0, "rate_limited": False}
 
     with ThreadPoolExecutor(max_workers=perfil.max_scrapers_concorrentes) as executor:
         futures = {executor.submit(scraper.buscar_vagas): scraper for scraper in scrapers}
@@ -259,11 +335,6 @@ def ciclo_de_busca(perfil: Perfil):
                 scrapers_com_problema.append(nome)
                 continue
 
-            # Cada scraper trata timeout por termo internamente (só loga e
-            # segue pro próximo termo), então um site totalmente bloqueado
-            # não lança exceção pra cá — só devolve lista vazia. Por isso
-            # também contamos "0 vaga bruta nessa fonte" como problema, não
-            # só exceção.
             if not vagas:
                 logger.warning(f"[{perfil.nome}] {nome} não retornou nenhuma vaga bruta neste ciclo.")
                 scrapers_com_problema.append(nome)
@@ -273,9 +344,6 @@ def ciclo_de_busca(perfil: Perfil):
             vagas_filtradas, descartes = filtrar_vagas(vagas, perfil.regras)
             descartes_escopo_ciclo.update(descartes)
 
-            # Eixo secundário (Ibéria, quando ligado): mesma regra de cargo,
-            # cidade diferente — sem duplicar o que já bateu na regra
-            # primária.
             vagas_secundarias = []
             if perfil.eixo_secundario_ativo and perfil.regras_eixo_secundario is not None:
                 ids_filtradas = {v.id for v in vagas_filtradas}
@@ -287,110 +355,21 @@ def ciclo_de_busca(perfil: Perfil):
 
             novas_da_fonte = 0
             for vaga in vagas_filtradas:
-                empresa_norm = _normalizar(vaga.empresa or "")
-                empresa_valida = empresa_norm not in ("", "nao informado", "confidencial", "empresa confidencial")
-                if vaga.id in vistos_no_ciclo_ids:
-                    continue
-                if empresa_valida and vaga.chave_secundaria in vistos_no_ciclo_chaves:
-                    continue
-                if ja_vista(vaga):
-                    vistos_no_ciclo_ids.add(vaga.id)
-                    if empresa_valida:
-                        vistos_no_ciclo_chaves.add(vaga.chave_secundaria)
-                    continue
-
-                vistos_no_ciclo_ids.add(vaga.id)
-                if empresa_valida:
-                    vistos_no_ciclo_chaves.add(vaga.chave_secundaria)
-
-                # Item 08: só notifica na hora quando a relevância passa do
-                # limiar (ver LIMIAR_DIGEST_IMEDIATO em config.py) — abaixo
-                # disso, vai pra fila do digest diário sem mensagem
-                # individual (ver _enviar_digest_diario). Fila é salvar com
-                # digest_pendente=True: não tem "notificação que pode
-                # falhar" nesse caminho (a mensagem só sai no digest, depois),
-                # então salvar direto não arrisca perder a vaga do jeito que
-                # salvar ANTES de notificar arriscava no caminho imediato.
-                #
-                # MEDIDO: vaga com Job.publicacao_antiga (publicado_em "há X
-                # meses/anos" — ver job.py) nunca vai pra notificação
-                # imediata, mesmo com relevância alta — score mede "bate com
-                # o que você procura", não "é recente". Site com pouco
-                # volume pra um termo deixa vaga de meses atrás na página
-                # visível (confirmado ao vivo: Sólides ordena por data, mas
-                # sem volume novo suficiente a antiga não sai da 1ª página).
-                # Não é descartada (mesma vaga ainda pode estar aberta) — só
-                # sai do caminho "🚨 urgente" e vai pro digest em lote.
-                if vaga.relevancia < 5:
-                    continue
-
-                if vaga.relevancia >= LIMIAR_DIGEST_IMEDIATO and not vaga.publicacao_antiga:
-                    if not notificar_vaga(vaga):
-                        logger.warning(
-                            f"[{perfil.nome}] Falha ao notificar '{vaga.titulo}' - não marcada "
-                            "como vista, tenta de novo no próximo ciclo."
-                        )
-                        continue
-                    salvar_vaga(vaga, perfil_chave=perfil.chave)
-                    logger.info(f"[{perfil.nome}] Nova vaga: {vaga.titulo} - {vaga.empresa}")
-                else:
-                    salvar_vaga(vaga, perfil_chave=perfil.chave, digest_pendente=True)
-                    motivo_digest = "vaga antiga" if vaga.publicacao_antiga else f"relevância {vaga.relevancia}/12"
-                    logger.info(
-                        f"[{perfil.nome}] Nova vaga (digest, {motivo_digest}): "
-                        f"{vaga.titulo} - {vaga.empresa}"
-                    )
-
-                total_novas += 1
-                novas_da_fonte += 1
+                if _processar_candidata(
+                    vaga, perfil.regras, perfil, False,
+                    vistos_no_ciclo_ids, vistos_no_ciclo_chaves, estado_linkedin,
+                ):
+                    total_novas += 1
+                    novas_da_fonte += 1
 
             for vaga in vagas_secundarias:
-                empresa_norm = _normalizar(vaga.empresa or "")
-                empresa_valida = empresa_norm not in ("", "nao informado", "confidencial", "empresa confidencial")
-                if vaga.id in vistos_no_ciclo_ids:
-                    continue
-                if empresa_valida and vaga.chave_secundaria in vistos_no_ciclo_chaves:
-                    continue
-                if ja_vista(vaga):
-                    vistos_no_ciclo_ids.add(vaga.id)
-                    if empresa_valida:
-                        vistos_no_ciclo_chaves.add(vaga.chave_secundaria)
-                    continue
+                if _processar_candidata(
+                    vaga, perfil.regras_eixo_secundario, perfil, True,
+                    vistos_no_ciclo_ids, vistos_no_ciclo_chaves, estado_linkedin,
+                ):
+                    total_novas += 1
+                    novas_da_fonte += 1
 
-                vistos_no_ciclo_ids.add(vaga.id)
-                if empresa_valida:
-                    vistos_no_ciclo_chaves.add(vaga.chave_secundaria)
-
-                if vaga.relevancia < 5:
-                    continue
-
-                # Mesma regra de vaga antiga do loop acima.
-                if vaga.relevancia >= LIMIAR_DIGEST_IMEDIATO and not vaga.publicacao_antiga:
-                    if not notificar_vaga_exploratoria(vaga):
-                        logger.warning(
-                            f"[{perfil.nome}] Falha ao notificar '{vaga.titulo}' (exploratória) - "
-                            "não marcada como vista, tenta de novo no próximo ciclo."
-                        )
-                        continue
-                    salvar_vaga(vaga, perfil_chave=perfil.chave)
-                    logger.info(
-                        f"[{perfil.nome}] Nova vaga exploratória ({perfil.eixo_secundario_rotulo}): "
-                        f"{vaga.titulo} - {vaga.empresa}"
-                    )
-                else:
-                    salvar_vaga(vaga, perfil_chave=perfil.chave, digest_pendente=True, exploratoria=True)
-                    motivo_digest = "vaga antiga" if vaga.publicacao_antiga else f"relevância {vaga.relevancia}/12"
-                    logger.info(
-                        f"[{perfil.nome}] Nova vaga exploratória (digest, {motivo_digest}): "
-                        f"{vaga.titulo} - {vaga.empresa}"
-                    )
-
-                total_novas += 1
-                novas_da_fonte += 1
-
-            # Funil por fonte: sem isso só dava pra ver bruta (por fonte) e
-            # nova (só o total do ciclo) — o meio (quanto o filtro de
-            # cargo/cidade descarta, fonte por fonte) ficava invisível.
             logger.info(
                 f"[{perfil.nome}][{nome}] Funil: {len(vagas)} brutas → "
                 f"{len(vagas_filtradas) + len(vagas_secundarias)} filtradas → {novas_da_fonte} novas"
@@ -401,24 +380,12 @@ def ciclo_de_busca(perfil: Perfil):
         f"{total_novas} nova(s)."
     )
 
-    # MEDIDO: descarte por escopo era invisível no log — o funil mostra
-    # bruta → filtrada → nova, mas nunca QUAL escopo derrubou vaga nem
-    # QUANTAS. Um escopo mal reconhecido (texto cru tipo "lagos nigeria",
-    # não mapeado em _MERCADOS_REMOTO) barra do jeito certo, mas some sem
-    # rastro — foi assim que um bug real (escopo virando allowlist) passou
-    # despercebido até virar relato explícito. Loga só quando há descarte
-    # (a maioria dos ciclos não tem nenhum), ordenado do que mais derrubou
-    # vaga pro que menos derrubou.
     if descartes_escopo_ciclo:
         detalhe = "; ".join(
             f"{escopo} ({n})" for escopo, n in descartes_escopo_ciclo.most_common()
         )
         logger.info(f"[{perfil.nome}] Descarte por escopo: {detalhe}")
 
-    # Alerta de saúde: se a maioria das fontes falhou/voltou vazia, avisa no
-    # Telegram. Sem isso, um bloqueio geral ou mudança de layout passaria
-    # despercebido — o workflow do GitHub Actions continuaria "verde" mesmo
-    # com tudo quebrado.
     if scrapers and len(scrapers_com_problema) >= len(scrapers) / 2:
         enviar_mensagem(
             f"⚠️ <b>JobRadar {perfil.nome} com problema</b>\n\n"
@@ -428,15 +395,10 @@ def ciclo_de_busca(perfil: Perfil):
         )
 
     _enviar_heartbeat_diario(perfil, total_novas, scrapers_com_problema, len(scrapers))
-    _enviar_digest_diario(perfil)
     return total_novas
 
 
 def _rodar_um_ciclo_de_cada(perfis: list[Perfil]) -> int:
-    # Uma vez por execução, não por perfil: o offset do getUpdates (ver
-    # processar_feedback_pendente) é global — feedback de vaga não tem
-    # perfil, e rodar duas vezes na mesma execução só gastaria uma chamada
-    # de API à toa (a segunda sempre veria "nada novo desde a última vez").
     processar_feedback_pendente()
     total_geral_novas = 0
 
@@ -457,6 +419,8 @@ def _rodar_um_ciclo_de_cada(perfis: list[Perfil]) -> int:
         novas = ciclo_de_busca(perfil)
         total_geral_novas += (novas or 0)
 
+    _enviar_digest_24h()
+    _verificar_limpeza_chat_30_dias()
     return total_geral_novas
 
 
@@ -464,7 +428,6 @@ def main():
     parser = argparse.ArgumentParser(description="JobRadar - monitor de vagas")
     parser.add_argument(
         "--perfil",
-        required=True,
         nargs="+",
         choices=sorted(PERFIS.keys()),
         help=(
@@ -475,54 +438,64 @@ def main():
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Roda um único ciclo de busca (de cada perfil selecionado) e encerra "
-             "(usado no GitHub Actions, que já dispara o script periodicamente via cron).",
+        help="Roda um único ciclo de busca (de cada perfil selecionado) e encerra.",
     )
     parser.add_argument(
         "--avisar-ciclo",
         action="store_true",
         help="Envia mensagem no Telegram de início e encerramento da varredura deste ciclo.",
     )
+    parser.add_argument(
+        "--limpar-chat",
+        action="store_true",
+        help="Limpa imediatamente as mensagens enviadas pelo bot no chat do Telegram.",
+    )
     args = parser.parse_args()
+
+    try:
+        iniciar_db()
+    except BancoVazioSuspeito as e:
+        logger.error(str(e))
+        enviar_mensagem(f"🛑 <b>JobRadar abortado</b>\n\n{e}")
+        sys.exit(1)
+
+    if args.limpar_chat:
+        res = limpar_chat_telegram()
+        definir_metadado("limpeza_chat_ultima_data", datetime.now(timezone.utc).date().isoformat())
+        print(f"Limpeza concluída: {res}")
+        if not args.perfil:
+            return
+
+    if not args.perfil:
+        parser.error("Informe --perfil (ex: --perfil internacional brasil) ou --limpar-chat.")
 
     perfis_selecionados = [PERFIS[chave] for chave in args.perfil]
 
     if not args.once:
         print(f"\nIntervalo de checagem: {INTERVALO_MINUTOS} min\n")
 
-    # Chamado UMA VEZ só, antes de qualquer perfil rodar — não por perfil.
-    try:
-        iniciar_db()
-    except BancoVazioSuspeito as e:
-        logger.error(str(e))
-        nomes = ", ".join(p.nome for p in perfis_selecionados)
-        enviar_mensagem(f"🛑 <b>JobRadar abortado</b>\n\nPerfis desta execução: {nomes}\n\n{e}")
-        sys.exit(1)
-
     if args.once:
         if args.avisar_ciclo:
             enviar_mensagem(
                 "🔎 <b>JobRadar:</b> Iniciando varredura de vagas...\n"
-                "Varrendo fontes de Sistemas Embarcados, Firmware, C++, Telecom e Edge AI."
+                "Varrendo fontes de Sistemas Embarcados, Firmware, C++, Telecom, Python e IA."
             )
         total_novas = _rodar_um_ciclo_de_cada(perfis_selecionados)
         if args.avisar_ciclo:
             if total_novas > 0:
                 enviar_mensagem(
-                    f"🏁 <b>JobRadar:</b> Varredura concluída. <b>{total_novas}</b> nova(s) vaga(s) encontrada(s).\n"
-                    "Processo finalizado, memória liberada. Próxima checagem em 3h."
+                    f"🏁 <b>JobRadar:</b> Varredura concluída. <b>{total_novas}</b> nova(s) oferta(s) salva(s).\n"
+                    "Bicos enviados na hora; posições organizadas nos digests das 08h30 e 19h30 BRT."
                 )
             else:
                 enviar_mensagem(
-                    "🏁 <b>JobRadar:</b> Varredura concluída. Nenhuma nova vaga neste ciclo.\n"
-                    "Processo finalizado, memória liberada. Próxima checagem em 3h."
+                    "🏁 <b>JobRadar:</b> Varredura concluída. Nenhuma nova oferta neste ciclo."
                 )
         return
 
     enviar_mensagem(
         "⚡ <b>JobRadar iniciado!</b>\n\n"
-        "O computador ligou e o serviço foi iniciado automaticamente. "
-        "Realizando leitura e ranqueamento das vagas de Sistemas Embarcados, Firmware, C++, Telecom e Edge AI..."
+        "Realizando leitura e classificação de temperatura das vagas e bicos..."
     )
 
     while True:

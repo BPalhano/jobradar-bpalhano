@@ -1,7 +1,10 @@
 
+import html as html_lib
+import re
 import time
 from urllib.parse import quote_plus
 
+import requests
 from playwright.sync_api import sync_playwright
 
 from core.config import (
@@ -9,11 +12,54 @@ from core.config import (
     LOCATIONS_LINKEDIN_CIDADES_PRESENCIAL,
     LOCATIONS_LINKEDIN_REMOTO_APENAS,
 )
-from core.job import Job, _e_remoto, _normalizar, extrair_data_publicacao
+from core.job import Job, _e_remoto, _modalidade_pelo_texto, _normalizar, extrair_data_publicacao
 from core.logger import get_logger
 from scrapers.base import BaseScraper
 
 logger = get_logger()
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def extrair_job_id_linkedin(link: str) -> str | None:
+    m = re.search(r"-(\d+)/?$", link) or re.search(r"/view/(\d+)", link)
+    return m.group(1) if m else None
+
+
+def _limpar_html(fragmento: str) -> str:
+    sem_tags = re.sub(r"<[^>]+>", " ", fragmento)
+    return re.sub(r"\s+", " ", html_lib.unescape(sem_tags)).strip()
+
+
+def verificar_detalhe_linkedin(job: Job) -> str:
+    """Consulta o endpoint guest jobPosting/{id} para confirmar se uma vaga
+    marcada como Remoto (f_WT=2) não é na verdade Híbrido/Presencial na
+    descrição. Retorna 'ok', 'rate_limit', ou 'erro'."""
+    job_id = extrair_job_id_linkedin(job.link)
+    if not job_id:
+        return "erro"
+
+    url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
+    try:
+        resp = requests.get(url, headers={"User-Agent": _USER_AGENT}, timeout=10)
+        if resp.status_code == 429:
+            logger.warning("[LinkedIn] Rate limit (HTTP 429) ao verificar detalhe; pausando verificações deste ciclo.")
+            return "rate_limit"
+        if resp.status_code != 200:
+            return "erro"
+        body = resp.text
+        m_desc = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', body, re.S)
+        texto_detalhe = _limpar_html(m_desc.group(1) if m_desc else body)
+        badge_m = re.search(r'workplace-type[^>]*>(.*?)<', body, re.S)
+        badge = _limpar_html(badge_m.group(1)) if badge_m else ""
+        job.aplicar_verificacao_detalhe(texto_detalhe, workplace_badge=badge)
+        return "ok"
+    except requests.RequestException as e:
+        logger.debug(f"[LinkedIn] Erro ao verificar detalhe {job_id}: {type(e).__name__}")
+        return "erro"
 
 # Ver comentário equivalente em scrapers/gupy.py: só a 1a página nunca
 # alcançava vaga de cidade menor (Recife, Natal, Maceió etc.) — confirmado
@@ -110,17 +156,23 @@ class LinkedInScraper(BaseScraper):
 
     def buscar_vagas(self) -> list[Job]:
         vagas: list[Job] = []
-        for termo in self.termos_busca:
-            for location in self.locations:
-                vagas.extend(self._buscar_termo(termo, location, remoto=False))
-                vagas.extend(self._buscar_termo(termo, location, remoto=True))
-            for location in self.locations_remoto_apenas:
-                vagas.extend(self._buscar_termo(termo, location, remoto=True))
-            for location in self.locations_cidades_presencial:
-                vagas.extend(self._buscar_termo(
-                    termo, location, remoto=False,
-                    max_paginas=MAX_PAGINAS_CIDADE, rotulo="cidade",
-                ))
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(user_agent=_USER_AGENT)
+            try:
+                for termo in self.termos_busca:
+                    for location in self.locations:
+                        vagas.extend(self._buscar_termo(page, termo, location, remoto=False))
+                        vagas.extend(self._buscar_termo(page, termo, location, remoto=True))
+                    for location in self.locations_remoto_apenas:
+                        vagas.extend(self._buscar_termo(page, termo, location, remoto=True))
+                    for location in self.locations_cidades_presencial:
+                        vagas.extend(self._buscar_termo(
+                            page, termo, location, remoto=False,
+                            max_paginas=MAX_PAGINAS_CIDADE, rotulo="cidade",
+                        ))
+            finally:
+                browser.close()
 
         total_mercados = (
             len(self.locations) + len(self.locations_remoto_apenas)
@@ -136,6 +188,7 @@ class LinkedInScraper(BaseScraper):
 
     def _buscar_termo(
         self,
+        page,
         termo: str,
         location: str,
         remoto: bool,
@@ -145,96 +198,74 @@ class LinkedInScraper(BaseScraper):
         tag = f"{location}, remoto (f_WT=2)" if remoto else f"{location}, {rotulo}"
         logger.info(f"[LinkedIn] Buscando ({tag}): {termo}")
         vagas: list[Job] = []
-        # quote_plus em vez de .replace(" ", "+") manual: termo (ou location)
-        # pode ter "&" ou acento (ex: "BI & Analytics Analyst", "México"),
-        # que sem escapar quebra a query string no meio e corrompe a busca
-        # silenciosamente.
         termo_url = quote_plus(termo)
         location_url = quote_plus(location)
         if max_paginas is None:
             max_paginas = MAX_PAGINAS_REMOTO if remoto else MAX_PAGINAS
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        try:
+            for pagina in range(max_paginas):
+                start = pagina * 10
+                filtro_wt = "&f_WT=2" if remoto else ""
+                url = (
+                    "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                    f"?keywords={termo_url}&location={location_url}{filtro_wt}&start={start}"
                 )
-            )
+                page.goto(url, timeout=60000)
+                time.sleep(2)
 
-            try:
-                for pagina in range(max_paginas):
-                    start = pagina * 10
-                    filtro_wt = "&f_WT=2" if remoto else ""
-                    url = (
-                        "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-                        f"?keywords={termo_url}&location={location_url}{filtro_wt}&start={start}"
-                    )
-                    page.goto(url, timeout=60000)
-                    time.sleep(2)
+                cards = page.query_selector_all("li")
+                if not cards:
+                    if pagina == 0:
+                        logger.warning(
+                            f"[LinkedIn] Nenhum resultado retornado ({tag}) — provável "
+                            "bloqueio/rate-limit do LinkedIn nesse endpoint, ou 0 vaga real."
+                        )
+                    break
 
-                    cards = page.query_selector_all("li")
-                    if not cards:
-                        if pagina == 0:
-                            logger.warning(
-                                f"[LinkedIn] Nenhum resultado retornado ({tag}) — provável "
-                                "bloqueio/rate-limit do LinkedIn nesse endpoint, ou 0 vaga real."
-                            )
-                        break
-
-                    for card in cards:
-                        try:
-                            titulo_el = card.query_selector("h3.base-search-card__title")
-                            if not titulo_el:
-                                continue
-                            titulo = titulo_el.inner_text().strip()
-
-                            empresa_el = card.query_selector("h4.base-search-card__subtitle a")
-                            empresa = empresa_el.inner_text().strip() if empresa_el else "Não informado"
-
-                            local_el = card.query_selector(".job-search-card__location")
-                            local = local_el.inner_text().strip() if local_el else "Não informado"
-
-                            # f_WT=2 já garante que é vaga remota (o próprio
-                            # LinkedIn classificou assim), mesmo quando o
-                            # campo local só mostra a cidade da empresa —
-                            # marca direto, sem precisar achar "remoto" no
-                            # texto do local. f_WT=2 às vezes diverge do
-                            # próprio anúncio (título diz "Hybrid") —
-                            # Job.__post_init__ corrige isso pra QUALQUER
-                            # fonte, não só aqui. Passada nacional: só marca
-                            # se o próprio card organicamente disser isso no
-                            # local.
-                            if remoto:
-                                modalidade = "Remoto"
-                            else:
-                                modalidade = "Remoto" if _e_remoto(_normalizar(local)) else ""
-
-                            link_el = card.query_selector("a.base-card__full-link")
-                            link = link_el.get_attribute("href") if link_el else None
-                            if not link:
-                                continue
-                            link = link.split("?")[0]
-
-                            publicado_em = extrair_data_publicacao(card.inner_text())
-
-                            vagas.append(Job(
-                                titulo=titulo,
-                                empresa=empresa,
-                                local=local,
-                                link=link,
-                                site="LinkedIn",
-                                publicado_em=publicado_em,
-                                modalidade=modalidade,
-                            ))
-                        except Exception as e:
-                            logger.warning(f"[LinkedIn] Erro ao processar card: {e}")
+                for card in cards:
+                    try:
+                        titulo_el = card.query_selector("h3.base-search-card__title")
+                        if not titulo_el:
                             continue
+                        titulo = titulo_el.inner_text().strip()
 
-            except Exception as e:
-                logger.error(f"[LinkedIn] Erro ao buscar '{termo}' ({tag}): {e}")
-            finally:
-                browser.close()
+                        empresa_el = card.query_selector("h4.base-search-card__subtitle a")
+                        empresa = empresa_el.inner_text().strip() if empresa_el else "Não informado"
+
+                        local_el = card.query_selector(".job-search-card__location")
+                        local = local_el.inner_text().strip() if local_el else "Não informado"
+                        card_texto = card.inner_text()
+
+                        if remoto:
+                            modalidade = "Remoto"
+                        elif _e_remoto(_normalizar(local)):
+                            modalidade = "Remoto"
+                        else:
+                            modalidade = _modalidade_pelo_texto(f"{titulo} {local} {card_texto}") or ""
+
+                        link_el = card.query_selector("a.base-card__full-link")
+                        link = link_el.get_attribute("href") if link_el else None
+                        if not link:
+                            continue
+                        link = link.split("?")[0]
+
+                        publicado_em = extrair_data_publicacao(card_texto)
+
+                        vagas.append(Job(
+                            titulo=titulo,
+                            empresa=empresa,
+                            local=local,
+                            link=link,
+                            site="LinkedIn",
+                            publicado_em=publicado_em,
+                            modalidade=modalidade,
+                        ))
+                    except Exception as e:
+                        logger.warning(f"[LinkedIn] Erro ao processar card: {e}")
+                        continue
+
+        except Exception as e:
+            logger.error(f"[LinkedIn] Erro ao buscar '{termo}' ({tag}): {e}")
 
         return vagas

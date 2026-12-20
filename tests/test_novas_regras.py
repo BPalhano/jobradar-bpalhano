@@ -76,7 +76,7 @@ def test_pontuar_relevancia_novos_pontos():
         site="Gupy",
         modalidade="Remoto",
     )
-    assert job_prestacao.pontuar_relevancia(regras) == score_base + 1
+    assert job_prestacao.pontuar_relevancia(regras) == score_base + 8
 
     job_salario = Job(
         titulo="Engenheiro de Firmware",
@@ -87,7 +87,7 @@ def test_pontuar_relevancia_novos_pontos():
         modalidade="Remoto",
         salario="USD 3000 - 5000",
     )
-    assert job_salario.pontuar_relevancia(regras) == score_base + 1
+    assert job_salario.pontuar_relevancia(regras) == score_base + 12
 
     job_ambos = Job(
         titulo="Engenheiro de Firmware (Contractor)",
@@ -98,14 +98,14 @@ def test_pontuar_relevancia_novos_pontos():
         modalidade="Remoto",
         salario="USD 3000 - 5000",
     )
-    assert job_ambos.pontuar_relevancia(regras) == score_base + 2
+    assert job_ambos.pontuar_relevancia(regras) == score_base + 20
 
 
 def test_linha_relevancia():
-    assert "12/12" in _linha_relevancia(12)
-    assert "⭐⭐⭐⭐⭐" in _linha_relevancia(12)
-    assert "6/12" in _linha_relevancia(6)
-    assert "0/12" in _linha_relevancia(0)
+    assert "🔥 FERVIDA (92/100)" == _linha_relevancia(92)
+    assert "☀️ QUENTE (72/100)" == _linha_relevancia(72)
+    assert "🌤️ MORNA (55/100)" == _linha_relevancia(55)
+    assert "🧊 FRIA (12/100)" == _linha_relevancia(12)
 
 from database.database import iniciar_db, salvar_vaga, ja_vista, _conectar
 

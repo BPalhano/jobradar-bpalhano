@@ -132,22 +132,34 @@ def _garantir_coluna_situacao(conn):
 
 
 def _garantir_coluna_feedback(conn):
-    """Migração leve: reação 👍/👎 no Telegram (botão inline, ver
-    notifier/telegram.py) grava aqui se a vaga notificada era boa ou era
-    ruído — sinal que hoje não existe em lugar nenhum. Sem isso, ajustar
-    KEYWORDS_CARGO_AMBIGUO/FERRAMENTAS_TITULO/TERMOS_BUSCA continua sendo
-    intuição de quem lê o log, do mesmo jeito que os bugs de precisão desta
-    base sempre nasceram.
-
-    Diferente de situacao (que sempre tem valor, default 'nova'), feedback
-    fica NULL até alguém de fato reagir — NULL aqui significa "sem reação
-    ainda", um estado real e distinto de "positivo"/"negativo", não um
-    buraco de migração pra preencher. Por isso não tem backfill: as 780
-    linhas antigas continuam NULL até o usuário reagir (ou não) de agora
-    em diante — não dá pra inferir reação passada que nunca aconteceu."""
     colunas = [linha[1] for linha in conn.execute("PRAGMA table_info(vagas_vistas)")]
     if "feedback" not in colunas:
         conn.execute("ALTER TABLE vagas_vistas ADD COLUMN feedback TEXT")
+
+
+def _garantir_colunas_oferta(conn):
+    """Migração leve para categoria_oferta ('bico'|'permanente') e modalidade_verificada."""
+    colunas = [linha[1] for linha in conn.execute("PRAGMA table_info(vagas_vistas)")]
+    if "categoria_oferta" not in colunas:
+        conn.execute("ALTER TABLE vagas_vistas ADD COLUMN categoria_oferta TEXT")
+    if "modalidade_verificada" not in colunas:
+        conn.execute("ALTER TABLE vagas_vistas ADD COLUMN modalidade_verificada INTEGER")
+
+    conn.execute("""
+        UPDATE vagas_vistas
+        SET categoria_oferta = CASE
+            WHEN lower(coalesce(site, '')) LIKE 'workana%'
+              OR lower(coalesce(site, '')) LIKE '%99freelas%'
+              OR lower(coalesce(site, '')) LIKE '%freelancer%'
+              OR lower(coalesce(tipo_contrato, '')) LIKE '%freelance%'
+              OR lower(coalesce(tipo_contrato, '')) LIKE '%contractor%'
+              OR lower(coalesce(tipo_contrato, '')) LIKE '%prestação%'
+              OR lower(coalesce(tipo_contrato, '')) LIKE '%pj%'
+            THEN 'bico'
+            ELSE 'permanente'
+        END
+        WHERE categoria_oferta IS NULL
+    """)
 
 
 class BancoVazioSuspeito(RuntimeError):
@@ -182,6 +194,7 @@ def iniciar_db():
         _garantir_colunas_digest(conn)
         _garantir_coluna_situacao(conn)
         _garantir_coluna_feedback(conn)
+        _garantir_colunas_oferta(conn)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vagas_digest_pendente "
             "ON vagas_vistas (perfil, digest_pendente)"
@@ -190,14 +203,17 @@ def iniciar_db():
             "CREATE INDEX IF NOT EXISTS idx_vagas_chave_secundaria "
             "ON vagas_vistas (chave_secundaria)"
         )
-        # Tabela chave/valor genérica — usada hoje só pra guardar a data do
-        # último heartbeat diário (ver notifier/telegram.py e main.py), mas
-        # serve pra qualquer estado simples que precise sobreviver entre
-        # ciclos sem virar coluna nova em vagas_vistas.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS metadados (
                 chave TEXT PRIMARY KEY,
                 valor TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mensagens_telegram (
+                message_id INTEGER PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                enviada_em TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
         total_vagas = conn.execute("SELECT COUNT(*) FROM vagas_vistas").fetchone()[0]
@@ -258,26 +274,25 @@ def definir_metadado(chave: str, valor: str):
 
 
 def salvar_vaga(job, perfil_chave: str = "", digest_pendente: bool = False, exploratoria: bool = False):
-    """`digest_pendente=True` marca a vaga como ainda não notificada —
-    entrou na fila do digest diário (ver _enviar_digest_diario em main.py)
-    em vez de mandar mensagem individual na hora, porque a relevância ficou
-    abaixo do limiar. `perfil_chave` é o que permite o digest buscar só as
-    pendentes DESSE perfil (ver obter_vagas_pendentes_digest) — sem isso,
-    rodar brasil+internacional na mesma execução misturaria a fila dos
-    dois."""
+    """Persiste a vaga no banco de dedup e fila do digest."""
+    categoria = getattr(job, "categoria_oferta", "") or (
+        "bico" if getattr(job, "e_prestacao_servico", False) else "permanente"
+    )
+    mod_verificada = int(bool(getattr(job, "modalidade_verificada", False)))
     with _conectar() as conn:
         conn.execute(
             """
             INSERT OR IGNORE INTO vagas_vistas
                 (id, titulo, empresa, local, link, site, chave_secundaria, publicado_em,
-                 modalidade, salario, tipo_contrato, relevancia, perfil, digest_pendente, exploratoria, situacao)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 modalidade, salario, tipo_contrato, relevancia, perfil, digest_pendente,
+                 exploratoria, situacao, categoria_oferta, modalidade_verificada)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job.id, job.titulo, job.empresa, job.local, job.link, job.site,
                 job.chave_secundaria, job.publicado_em, job.modalidade, job.salario,
                 job.tipo_contrato, job.relevancia, perfil_chave, int(digest_pendente),
-                int(exploratoria), "nova",
+                int(exploratoria), "nova", categoria, mod_verificada,
             ),
         )
 
@@ -328,14 +343,93 @@ def obter_vagas_pendentes_digest(perfil_chave: str) -> list[tuple]:
 
 
 def marcar_digest_enviado(perfil_chave: str):
-    """Só chamar depois que TODAS as partes do digest confirmarem envio
-    (ver enviar_digest em notifier/telegram.py) — se qualquer parte falhar,
-    não limpa nada, pra não perder vaga: fica tudo pendente e tenta nas
-    partes de novo no próximo envio, mesmo que isso duplique alguma que já
-    tinha saído com sucesso numa parte anterior. Duplicar é aceitável;
-    perder não."""
+    """Marca pendências de digest do perfil como enviadas."""
     with _conectar() as conn:
         conn.execute(
             "UPDATE vagas_vistas SET digest_pendente = 0 WHERE perfil = ? AND digest_pendente = 1",
             (perfil_chave,),
+        )
+
+
+def obter_top_vagas_ultimas_24h(
+    limite: int = 10,
+    temperatura_minima: int = 45,
+    perfil_chave: str | None = None,
+) -> dict[str, list[tuple]]:
+    """Retorna o Top N de ofertas das últimas 24h (maiores temperaturas),
+    segmentado em 'permanente' e 'bico', garantindo presença das duas
+    seções quando houver bicos elegíveis no período."""
+    filtro_perfil = "AND perfil = ?" if perfil_chave else ""
+    params_base = (temperatura_minima,) + ((perfil_chave,) if perfil_chave else ())
+
+    sql = f"""
+        SELECT titulo, empresa, link, relevancia, exploratoria,
+               coalesce(categoria_oferta, 'permanente') AS categoria_oferta,
+               coalesce(modalidade, '') AS modalidade,
+               coalesce(modalidade_verificada, 0) AS modalidade_verificada,
+               coalesce(salario, '') AS salario,
+               site,
+               coalesce(perfil, '') AS perfil
+        FROM vagas_vistas
+        WHERE encontrada_em >= datetime('now', '-24 hours')
+          AND coalesce(relevancia, 0) >= ?
+          {filtro_perfil}
+        ORDER BY relevancia DESC, encontrada_em DESC
+    """
+    with _conectar() as conn:
+        linhas = conn.execute(sql, params_base).fetchall()
+
+    permanentes = [l for l in linhas if l[5] != "bico"]
+    bicos = [l for l in linhas if l[5] == "bico"]
+
+    # Top N total combinando permanentes e bicos; reserva até 3 vagas para
+    # bicos quando existirem ambos os tipos, preservando sempre ordenação por temperatura.
+    if permanentes and bicos:
+        qtd_bicos = min(len(bicos), max(3, limite - len(permanentes)))
+        qtd_perm = min(len(permanentes), limite - qtd_bicos)
+        if qtd_perm + qtd_bicos < limite:
+            qtd_bicos = min(len(bicos), limite - qtd_perm)
+        selecionadas_perm = permanentes[:qtd_perm]
+        selecionadas_bico = bicos[:qtd_bicos]
+    else:
+        selecionadas_perm = permanentes[:limite]
+        selecionadas_bico = bicos[:limite]
+
+    return {
+        "permanente": selecionadas_perm,
+        "bico": selecionadas_bico,
+    }
+
+
+def registrar_mensagem_telegram(message_id: int, chat_id: str):
+    """Armazena o message_id enviado pelo bot para permitir limpeza periódica."""
+    with _conectar() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO mensagens_telegram (message_id, chat_id) VALUES (?, ?)",
+            (int(message_id), str(chat_id)),
+        )
+
+
+def obter_mensagens_telegram(chat_id: str | None = None) -> list[tuple[int, str, str]]:
+    """Lista todas as mensagens registradas no banco para limpeza no Telegram."""
+    with _conectar() as conn:
+        if chat_id:
+            return conn.execute(
+                "SELECT message_id, chat_id, enviada_em FROM mensagens_telegram WHERE chat_id = ? ORDER BY message_id ASC",
+                (str(chat_id),),
+            ).fetchall()
+        return conn.execute(
+            "SELECT message_id, chat_id, enviada_em FROM mensagens_telegram ORDER BY message_id ASC"
+        ).fetchall()
+
+
+def remover_mensagens_telegram(message_ids: list[int]):
+    """Remove do histórico local os IDs já deletados ou expirados."""
+    if not message_ids:
+        return
+    placeholders = ",".join("?" for _ in message_ids)
+    with _conectar() as conn:
+        conn.execute(
+            f"DELETE FROM mensagens_telegram WHERE message_id IN ({placeholders})",
+            [int(mid) for mid in message_ids],
         )

@@ -30,6 +30,7 @@ from core.config import (
     CIDADES_EUROPA_IBERICA,
     ATIVAR_EIXO_IBERICO_BR,
     MERCADOS_REMOTO_ACEITOS,
+    MODALIDADES_ACEITAS_BR,
     TERMOS_BUSCA,
     TERMOS_POR_CICLO,
 )
@@ -40,24 +41,30 @@ from core.config_intl import (
     FERRAMENTAS_INTL_TITULO,
     QUALIFICADORES_CARGO_INTL,
     TERMOS_BUSCA_INTL,
+    TERMOS_BUSCA_BICO_INTL,
     TERMOS_POR_CICLO_INTL,
     LOCATIONS_INTL,
-    DOMINIOS_INDEED_INTL,
     CIDADES_INTL,
+    MODALIDADES_ACEITAS_INTL,
     ATIVAR_EIXO_IBERICO,
     MERCADOS_REMOTO_ACEITOS_INTL,
     IDIOMAS_EXIGIDOS_INTL,
 )
 from core.job import RegrasFiltro
+from scrapers.apis_remotas import (
+    ArbeitnowScraper,
+    HackerNewsScraper,
+    HimalayasScraper,
+    JobicyScraper,
+    RemoteOKScraper,
+    RemotiveScraper,
+)
+from scrapers.freelas99 import Freelas99Scraper
+from scrapers.freelancer_intl import FreelancerIntlScraper
 from scrapers.geekhunter import GeekHunterScraper
-from scrapers.glassdoor import GlassdoorScraper
 from scrapers.gupy import GupyScraper
-from scrapers.indeed import IndeedScraper
-from scrapers.indeed_intl import IndeedIntlScraper
-from scrapers.jobs99 import Jobs99Scraper
 from scrapers.linkedin import LinkedInScraper
 from scrapers.linkedin_intl import LinkedInIntlScraper
-from scrapers.solides import SolidesScraper
 from scrapers.weworkremotely_intl import WeWorkRemotelyIntlScraper
 from scrapers.workana import WorkanaScraper
 
@@ -70,17 +77,11 @@ FREQUENCIA_BAIXA = "baixa"
 
 @dataclass
 class DefinicaoScraper:
-    """Uma fonte dentro de um perfil.
-
-    `kwargs_extras`: além de `termos_busca` (que todo scraper recebe), fonte
-    internacional precisa de argumento próprio — `locations=` no
-    LinkedInIntlScraper, `dominios=` no IndeedIntlScraper. Fonte do perfil
-    BR não precisa de nada extra (LinkedInScraper já traz seus países
-    default de config.py), então fica com kwargs_extras vazio.
-    """
+    """Uma fonte dentro de um perfil."""
     classe: type
     frequencia: str
     kwargs_extras: dict = field(default_factory=dict)
+    termos_override: list[str] | None = None
 
 
 @dataclass
@@ -110,6 +111,7 @@ _REGRAS_BR = RegrasFiltro(
     cidades=CIDADES,
     mercados_remoto_aceitos=MERCADOS_REMOTO_ACEITOS,
     palavras_exclusao=PALAVRAS_EXCLUSAO,
+    modalidades_aceitas=MODALIDADES_ACEITAS_BR,
 )
 
 # Eixo secundário (Ibéria): mesma regra de cargo, cidade europeia em vez de
@@ -158,15 +160,14 @@ _REGRAS_BR_IBERIA = RegrasFiltro(
 # internacional, sem nada daquele perfil hardcoded. Sem medição própria
 # ainda pra essa combinação (fonte + termos em português) — FREQUENCIA_BAIXA
 # até medir rendimento real.
+# Fontes produtivas no GitHub Actions (Indeed, Glassdoor, Solides e 99Jobs
+# desativados por bloqueio anti-bot/Cloudflare em datacenter ou 0 retorno em 5/5 runs).
 _SCRAPERS_BR = [
-    DefinicaoScraper(GupyScraper, FREQUENCIA_ALTA),        # ~2,6% de rendimento
-    DefinicaoScraper(LinkedInScraper, FREQUENCIA_ALTA),     # ~8,5% — a melhor fonte de longe
-    DefinicaoScraper(GlassdoorScraper, FREQUENCIA_ALTA),    # Nova fonte com alto volume de vagas
-    DefinicaoScraper(WorkanaScraper, FREQUENCIA_ALTA),      # Projetos, freelance e prestação de serviço
-    DefinicaoScraper(SolidesScraper, FREQUENCIA_ALTA),      # ~1,1%
-    DefinicaoScraper(IndeedScraper, FREQUENCIA_ALTA),       # ~1,1%
-    DefinicaoScraper(GeekHunterScraper, FREQUENCIA_BAIXA),  # <1%
-    DefinicaoScraper(Jobs99Scraper, FREQUENCIA_BAIXA),      # <1%, fonte confirmada funcionando
+    DefinicaoScraper(LinkedInScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(WorkanaScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(Freelas99Scraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(GupyScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(GeekHunterScraper, FREQUENCIA_BAIXA),
 ]
 
 PERFIL_BR = Perfil(
@@ -203,6 +204,7 @@ _REGRAS_INTL = RegrasFiltro(
     mercados_remoto_aceitos=MERCADOS_REMOTO_ACEITOS_INTL,
     idiomas_exigidos=IDIOMAS_EXIGIDOS_INTL,
     palavras_exclusao=PALAVRAS_EXCLUSAO,
+    modalidades_aceitas=MODALIDADES_ACEITAS_INTL,
 )
 
 # Eixo secundário (Ibéria): vaga presencial/híbrida em Portugal/Espanha,
@@ -218,12 +220,22 @@ _REGRAS_INTL_IBERIA = RegrasFiltro(
     palavras_exclusao=PALAVRAS_EXCLUSAO,
 )
 
-# Pipeline internacional
+# Pipeline internacional (fontes com API/JSON aberta + LinkedIn remoto + bicos)
 _SCRAPERS_INTL = [
-    DefinicaoScraper(LinkedInIntlScraper, FREQUENCIA_ALTA, {"locations": LOCATIONS_INTL}),
-    DefinicaoScraper(IndeedIntlScraper, FREQUENCIA_ALTA, {"dominios": DOMINIOS_INDEED_INTL}),
-    DefinicaoScraper(WeWorkRemotelyIntlScraper, FREQUENCIA_ALTA),
-    DefinicaoScraper(WorkanaScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(
+        LinkedInIntlScraper,
+        FREQUENCIA_ALTA,
+        {"locations": LOCATIONS_INTL, "incluir_nao_remoto": ATIVAR_EIXO_IBERICO},
+    ),
+    DefinicaoScraper(FreelancerIntlScraper, FREQUENCIA_ALTA, termos_override=TERMOS_BUSCA_BICO_INTL),
+    DefinicaoScraper(WorkanaScraper, FREQUENCIA_ALTA, termos_override=TERMOS_BUSCA_BICO_INTL),
+    DefinicaoScraper(RemotiveScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(ArbeitnowScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(JobicyScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(HimalayasScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(RemoteOKScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(HackerNewsScraper, FREQUENCIA_ALTA, termos_override=TERMOS_BUSCA_BICO_INTL),
+    DefinicaoScraper(WeWorkRemotelyIntlScraper, FREQUENCIA_ALTA, termos_override=TERMOS_BUSCA_BICO_INTL),
 ]
 
 PERFIL_INTL = Perfil(

@@ -130,12 +130,8 @@ def test_respeita_hora_configurada_quando_nao_e_zero(cenario, monkeypatch):
 
 
 def test_hora_configurada_entrega_de_manha_e_nao_de_madrugada(cenario, monkeypatch):
-    """Usa o valor REAL de DIGEST_HORA_UTC, nao um fixado no teste.
-
-    A escolha da usuaria foi receber de manha. Com cron de 3 em 3 horas e
-    ciclo de ~80 min, isso quer dizer: ciclo terminando ~04h UTC (01h da
-    madrugada em Brasilia) NAO manda; ciclo terminando ~10h UTC (07h20 em
-    Brasilia) manda."""
+    """Com cron alinhado para 08h30 BRT (11h30 UTC), madrugada (04h UTC = 01h BRT)
+    não dispara; após 11h UTC dispara."""
     from core.config import DIGEST_HORA_UTC
 
     monkeypatch.setattr(main, "DIGEST_HORA_UTC", DIGEST_HORA_UTC)
@@ -143,5 +139,5 @@ def test_hora_configurada_entrega_de_manha_e_nao_de_madrugada(cenario, monkeypat
     _rodar(monkeypatch, hora_utc=4)   # 01h da manha em Brasilia
     assert cenario["enviadas"] == [], "digest nao pode chegar de madrugada"
 
-    _rodar(monkeypatch, hora_utc=10)  # 07h20 da manha em Brasilia
+    _rodar(monkeypatch, hora_utc=12)  # 09h da manha em Brasilia
     assert len(cenario["enviadas"]) == 1, "digest tem que chegar de manha"

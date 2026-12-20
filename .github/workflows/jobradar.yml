@@ -2,8 +2,15 @@ name: JobRadar
 
 on:
   schedule:
-    - cron: "0 */3 * * *"
-  workflow_dispatch: {}
+    # Alinhado para finalizar por volta das 08h30 BRT (11:30 UTC) e 19h30 BRT (22:30 UTC)
+    - cron: "20 2,5,8,11,14,17,20,22 * * *"
+  workflow_dispatch:
+    inputs:
+      limpar_chat:
+        description: "Executar limpeza manual do chat do Telegram?"
+        required: false
+        default: "false"
+        type: boolean
 
 concurrency:
   group: jobradar-cycle
@@ -51,9 +58,12 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        # Executa o perfil internacional (foco em moedas fortes USD/EUR e 100% remoto)
-        # e o perfil brasil (vagas remotas nacionais).
-        run: python main.py --perfil internacional brasil --once
+        run: |
+          if [ "${{ inputs.limpar_chat }}" = "true" ]; then
+            python main.py --limpar-chat
+          else
+            python main.py --perfil internacional brasil --once
+          fi
 
       - name: Salvar vagas já vistas (evita notificação duplicada)
         run: |

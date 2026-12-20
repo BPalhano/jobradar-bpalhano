@@ -52,6 +52,13 @@ KEYWORDS_INTL = [
     "Embedded AI Engineer",
     "TinyML Engineer",
     "Computer Vision Engineer",
+    "AI Engineer",
+    "Machine Learning Engineer",
+    "Python Developer",
+    "Python Engineer",
+    "AI Trainer",
+    "Technical Translator",
+    "Tradutor Técnico",
     # Nomenclatura em Francês (Mercado França, Suíça, Bélgica, Canadá)
     "Ingénieur Systèmes Embarqués",
     "Ingénieur Logiciel Embarqué",
@@ -98,6 +105,15 @@ QUALIFICADORES_INTL = [
     "edge ai",
     "tinyml",
     "computer vision",
+    "machine learning",
+    "deep learning",
+    "python",
+    "pytorch",
+    "llm",
+    "ai",
+    "translation",
+    "traducao",
+    "localization",
     "signal processing",
     "traitement du signal",
     "embarqué",
@@ -145,9 +161,13 @@ QUALIFICADORES_CARGO_INTL = [
     "project",
     "firmware",
     "embedded",
+    "translator",
+    "tradutor",
+    "trainer",
+    "annotator",
 ]
 
-# Termos de consulta para varredura internacional no LinkedIn e agregadores
+# Termos de consulta para varredura internacional no LinkedIn
 TERMOS_BUSCA_INTL = [
     "embedded software engineer remote",
     "firmware engineer remote",
@@ -159,6 +179,7 @@ TERMOS_BUSCA_INTL = [
     "wireless engineer remote",
     "edge ai engineer remote",
     "computer vision engineer remote",
+    "python engineer remote",
     "embedded linux remote",
     "iot firmware engineer remote",
     "freertos remote",
@@ -166,6 +187,24 @@ TERMOS_BUSCA_INTL = [
     "telecommunications engineer remote",
     "ingénieur systèmes embarqués télétravail",
     "ingénieur logiciel embarqué remote",
+]
+
+# Termos limpos (sem sufixo "remote") para plataformas de bicos e APIs remotas
+TERMOS_BUSCA_BICO_INTL = [
+    "embedded",
+    "firmware",
+    "esp32",
+    "stm32",
+    "c++",
+    "python",
+    "computer vision",
+    "edge ai",
+    "dsp",
+    "signal processing",
+    "wireless",
+    "iot",
+    "freertos",
+    "translation",
 ]
 
 # Quantidade de termos buscados por ciclo de execução
@@ -182,8 +221,9 @@ LOCATIONS_INTL = [
     "Switzerland",
 ]
 
-# Modalidades de localização aceitas (100% Remoto em inglês, francês e português)
+# Modalidades de localização aceitas (100% Remoto estrito no exterior)
 CIDADES_INTL = ["Remote", "Remoto", "Télétravail", "Teletravail", "Home Office"]
+MODALIDADES_ACEITAS_INTL = ["Remoto"]
 
 # Mercados de onde a vaga remota é aceita (moedas fortes, Europa, América do Norte e contratação global)
 MERCADOS_REMOTO_ACEITOS_INTL = [

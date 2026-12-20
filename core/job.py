@@ -14,25 +14,23 @@ def _normalizar(texto: str) -> str:
 
 
 def _contem_termo(termo: str, texto: str, aceitar_plural: bool = False) -> bool:
-    """Substring com borda de palavra, não substring cru.
+    """Substring com borda de palavra/token, não substring cru.
 
-    "bi" solto como substring pegava qualquer palavra que contivesse "bi" no
-    meio — "bilíngue", "híbrido" (normalizado "hibrido"), "habilidade",
-    "mo(bi)le", "am(bi)ente" etc. Com borda de palavra, "bi" só bate como
-    palavra isolada, mas termos com espaço tipo "power bi" continuam
-    funcionando igual.
+    Evita falsos positivos como "bi" dentro de "bilíngue", "ble" dentro de
+    "flexible", "arm" dentro de "smart", "rf" dentro de "performance".
 
-    Existiam duas versões praticamente idênticas disso (_contem_termo com
-    \\b e _tem_termo com (?<!\\w)/(?!\\w)) — as duas asserções de borda são
-    equivalentes na prática pra qualquer termo que comece/termine em
-    caractere de palavra (todo termo daqui é texto normal, então sempre é o
-    caso). A única diferença real era o `s?` opcional pra plural, que virou
-    o parâmetro `aceitar_plural` abaixo. Duas funções fazendo a mesma coisa
-    de formas ligeiramente diferentes era risco de uma mudar (ex: corrigir
-    um bug de borda) e a outra ficar pra trás, divergindo em silêncio.
+    Para termos com pontuação final (ex: "c++", "c/c++"), só aplica (?!\\w)
+    quando o último caractere do termo é alfanumérico (\\w), permitindo casar
+    "c++20" enquanto mantém borda esquerda em "c". Termos de 1 caractere
+    (ex: "c") nunca ganham sufixo plural "s?".
     """
-    sufixo = "s?" if aceitar_plural else ""
-    return re.search(rf"(?<!\w){re.escape(termo)}{sufixo}(?!\w)", texto) is not None
+    if not termo:
+        return False
+    prefixo = r"(?<!\w)" if (termo[0].isalnum() or termo[0] == "_") else ""
+    termina_palavra = termo[-1].isalnum() or termo[-1] == "_"
+    sufixo = "s?" if (aceitar_plural and termina_palavra and len(termo) > 1) else ""
+    posfixo = r"(?!\w)" if termina_palavra else ""
+    return re.search(rf"{prefixo}{re.escape(termo)}{sufixo}{posfixo}", texto) is not None
 
 
 # Vocabulário de "é vaga remota" usado no campo local. Antes só tinha
@@ -71,28 +69,43 @@ def _e_remoto(texto: str) -> bool:
     return any(termo in texto for termo in TERMOS_REMOTO)
 
 
-# Vocabulário que, no TÍTULO da vaga, contradiz "remoto" — usado pra não
-# confiar cegamente em fonte com filtro nativo de remoto (f_WT=2 do
-# LinkedIn) quando ela diverge do próprio anúncio. MEDIDO em produção: 1
-# de 81 vagas internacionais veio com modalidade=Remoto (via f_WT=2, o
-# LinkedIn classificou como remota) mas o título dizia "Data Analyst
-# (Analista de Datos) - Hybrid" — o filtro do próprio LinkedIn às vezes
-# diverge do anúncio real. Como o perfil internacional só quer remoto de
-# verdade, o título vence quando contradiz a classificação da fonte.
-_TERMOS_TITULO_HIBRIDO = ["hybrid", "hibrido"]
-_TERMOS_TITULO_PRESENCIAL = ["on-site", "onsite", "on site", "presencial"]
+# Vocabulário que contradiz "remoto" (usado em título, local e detalhe da
+# vaga do LinkedIn). Evita falso positivo em termos técnicos como "hybrid cloud",
+# "hybrid vehicle", "hybrid electric", "hybrid simulation" via lookahead negativo.
+_PADROES_HIBRIDO = [
+    re.compile(
+        r"(?<!\w)(?:hybrid|hibrid[oa]|hybride)"
+        r"(?!\s+(?:cloud|vehicle|vehicles|electric|powertrain|system|systems|"
+        r"network|networks|model|models|architecture|simulation|ray|beamforming|ai|ml))(?!\w)"
+    ),
+    re.compile(r"(?<!\w)(?:semi[\s-]?presencial|trabalho\s+hibrido|modelo\s+hibrido|regime\s+hibrido|home\s+office\s+parcial)(?!\w)"),
+    re.compile(r"(?<!\w)\d+\s*(?:days?|dias?)\s*(?:a\s+week|per\s+week|por\s+semana|in[\s-]office|on[\s-]site|presencia(?:l|is))(?!\w)"),
+    re.compile(r"(?<!\w)(?:on[\s-]?site|in[\s-]?office)\s+\d+\s*(?:days?|dias?)(?!\w)"),
+]
+_PADROES_PRESENCIAL = [
+    re.compile(r"(?<!\w)(?:on[\s-]?site|onsite|presencial|presentiel|in[\s-]?office|100%\s*in\s+office)(?!\w)"),
+]
+
+
+def _modalidade_pelo_texto(texto: str, incluir_padroes_extensos: bool = False) -> str | None:
+    """Devolve 'Híbrido' ou 'Presencial' quando o texto declara regime não-remoto.
+    Por padrão analisa título/local; com incluir_padroes_extensos=True analisa
+    também descrições completas (ex: página de detalhe do LinkedIn).
+    """
+    if not texto:
+        return None
+    texto_norm = _normalizar(texto)
+    padroes_hib = _PADROES_HIBRIDO if incluir_padroes_extensos else _PADROES_HIBRIDO[:2]
+    if any(p.search(texto_norm) for p in padroes_hib):
+        return "Híbrido"
+    if any(p.search(texto_norm) for p in _PADROES_PRESENCIAL):
+        return "Presencial"
+    return None
 
 
 def _modalidade_pelo_titulo(titulo: str) -> str | None:
-    """Devolve a modalidade real quando o TÍTULO contradiz "remoto"
-    (Híbrido/Presencial) — None quando o título não contradiz nada (a
-    classificação da fonte permanece confiável)."""
-    titulo_norm = _normalizar(titulo)
-    if any(termo in titulo_norm for termo in _TERMOS_TITULO_HIBRIDO):
-        return "Híbrido"
-    if any(termo in titulo_norm for termo in _TERMOS_TITULO_PRESENCIAL):
-        return "Presencial"
-    return None
+    """Alias mantido para compatibilidade: detecta Híbrido/Presencial no título."""
+    return _modalidade_pelo_texto(titulo, incluir_padroes_extensos=False)
 
 
 _FLAGS_REMOTO = ("remoto", "remota", "remote")
@@ -197,6 +210,10 @@ _MERCADOS_REMOTO = {
     "america latina": "LATAM",
     "europe": "Europa",
     "europa": "Europa",
+    "european union": "Europa",
+    "european economic": "Europa",
+    "european economic area": "Europa",
+    "eea": "Europa",
     "emea": "EMEA",
     # Resto dos países hispanofalantes/lusófonos que MERCADOS_REMOTO_ACEITOS_INTL
     # passou a aceitar — sem entrada aqui, "Remote - Peru"/"Remote - Uruguay"
@@ -269,6 +286,21 @@ _CIDADES_MERCADO = {
     "caen": "França",
     "sophia antipolis": "França",
     "meylan": "França",
+    "marseille": "França",
+    "nice": "França",
+    "lille": "França",
+    "bordeaux": "França",
+    "strasbourg": "França",
+    "gif-sur-yvette": "França",
+    "saclay": "França",
+    # Canadá
+    "montreal": "Canadá",
+    "toronto": "Canadá",
+    "vancouver": "Canadá",
+    "ottawa": "Canadá",
+    "waterloo": "Canadá",
+    "calgary": "Canadá",
+    "quebec": "Canadá",
     # Alemanha
     "berlin": "Alemanha",
     "munich": "Alemanha",
@@ -282,13 +314,27 @@ _CIDADES_MERCADO = {
     "oxford": "Reino Unido",
     "bristol": "Reino Unido",
     "edinburgh": "Reino Unido",
+    "manchester": "Reino Unido",
+    "birmingham": "Reino Unido",
+    "leeds": "Reino Unido",
+    "glasgow": "Reino Unido",
+    "belfast": "Reino Unido",
     "dublin": "Irlanda",
     # Outros polos europeus
     "amsterdam": "Holanda",
     "eindhoven": "Holanda",
+    "rotterdam": "Holanda",
+    "utrecht": "Holanda",
+    "delft": "Holanda",
     "zurich": "Suíça",
     "geneva": "Suíça",
     "lausanne": "Suíça",
+    "basel": "Suíça",
+    "bern": "Suíça",
+    "milan": "Itália",
+    "milano": "Itália",
+    "rome": "Itália",
+    "turin": "Itália",
     "stockholm": "Suécia",
     "copenhagen": "Dinamarca",
     "helsinki": "Finlândia",
@@ -834,16 +880,14 @@ def extrair_data_publicacao(texto_card: str) -> str:
     return ""
 
 
-# Ordem importa: do mais específico pro mais genérico. Título não é
-# filtrado por senioridade — só é classificado, pra decidir isso na hora de
-# ler a notificação, não em deixar a vaga passar ou não.
+# Ordem importa: do mais específico pro mais genérico.
 _NIVEIS_SENIORIDADE = [
-    ("Estágio/Trainee", (r"estagi[ao]", r"estagio", r"trainee")),
-    ("Júnior", (r"junior", r"jr\.?")),
-    ("Pleno", (r"pleno", r"pl\.?")),
+    ("Estágio/Trainee", (r"estagi[ao]", r"estagiari[ao]", r"estagio", r"trainee", r"intern(?:ship)?", r"apprentice", r"aprendiz")),
+    ("Júnior", (r"junior", r"jr\.?", r"entry[\s-]?level", r"associate")),
+    ("Pleno", (r"pleno", r"pl\.?", r"mid[\s-]?level", r"mid", r"intermediate")),
     ("Sênior", (r"senior", r"sr\.?", r"sênior")),
-    ("Especialista", (r"especialista", r"specialist")),
-    ("Liderança", (r"coordenador", r"coordenadora", r"gerente", r"manager", r"head")),
+    ("Especialista", (r"especialista", r"specialist", r"staff", r"principal")),
+    ("Liderança", (r"coordenador", r"coordenadora", r"gerente", r"manager", r"head", r"tech\s+lead", r"team\s+lead", r"lead", r"architect", r"arquiteto", r"director", r"diretor")),
 ]
 
 
@@ -953,6 +997,34 @@ class RegrasFiltro:
     # (BR não precisa — fonte já é 100% brasileira/portuguesa).
     idiomas_exigidos: list[str] | None = None
     palavras_exclusao: list[str] | None = None
+    # Segmentação explícita de modalidades aceitas (ex: ["Remoto"] para
+    # Internacional; ["Remoto", "Híbrido", "Presencial", ""] para Brasil).
+    # None mantém compatibilidade legada (delegando para cidades).
+    modalidades_aceitas: list[str] | None = None
+
+
+@dataclass
+class TemperaturaOferta:
+    """Decomposição expressiva da temperatura da oferta (0 a 100)."""
+    score: int
+    nivel: str  # "Fervida", "Quente", "Morna", "Fria"
+    emoji: str  # "🔥", "☀️", "🌤️", "🧊"
+    tecnico: int  # 0-40
+    modalidade: int  # 0-25
+    comercial: int  # 0-20
+    frescor: int  # 0-15
+    etiqueta_modalidade: str
+
+    @property
+    def rotulo(self) -> str:
+        return f"{self.emoji} {self.nivel.upper()} ({self.score}/100)"
+
+    @property
+    def resumo_eixos(self) -> str:
+        return (
+            f"Técnico {self.tecnico}/40 · Modalidade {self.modalidade}/25 · "
+            f"Comercial {self.comercial}/20 · Frescor {self.frescor}/15"
+        )
 
 
 @dataclass
@@ -974,39 +1046,41 @@ class _Avaliacao:
     idioma_bateu_titulo: bool
 
 
-# Pesos do score de relevância (pontuar_relevancia, máximo 10) — soma
-# simples, sem aprendizado de máquina: o conjunto de sinais é pequeno (5) e
-# o peso de cada um já é conhecido, não precisa de modelo pra isso. NÃO é
-# filtro — só ordena o que já passou combina_com(). MEDIDO: com ~320
-# vaga/dia aprovada (item 01 do perfil internacional sozinho já passou de
-# 10/dia pra isso), toda vaga chegava com o mesmo destaque no Telegram, a
-# ideal e a tolerável lado a lado sem diferença nenhuma.
-_PESO_CARGO_FORTE = 3
-_PESO_CARGO_AMBIGUO = 2
-_PESO_FERRAMENTA = 2
-_PESO_SENIORIDADE_ALVO = 2
-_PESO_SENIORIDADE_NEUTRA = 1  # título sem nível classificável — não penaliza por falta de informação
-# MEDIDO: classificar sem excluir (ver docstring de _detectar_senioridade)
-# continua certo, mas 0 pontos pra Sênior/Especialista/Liderança tratava
-# "acima do alvo" igual a "não deu pra saber" — as duas ficavam empatadas
-# no score. Medido contra as 780 vagas do jobs.db real: 25% classificam
-# Sênior/Especialista/Liderança, 65% não especificado, só 5,5%
-# Júnior/Pleno — sem separar os dois grupos de zero pontos, a maioria das
-# vagas realmente no alvo não se destacava de vaga acima do alvo nenhuma.
-# Peso negativo simétrico ao bônus (+2/-2): puxa pra baixo sem excluir —
-# a vaga continua passando por combina_com() e notificando (imediata ou no
-# digest), só cai mais no ranking.
-_PESO_SENIORIDADE_ACIMA_DO_ALVO = -2
-_PESO_MERCADO = 2
-_PESO_MERCADO_NAO_CONFIRMADO = 1  # remota sem mercado declarado no texto (aceita por padrão, sem confirmar)
-_PESO_IDIOMA = 1
-_PESO_PRESTACAO_SERVICO = 1  # prestação de serviço / contractor / freelance / projeto
-_PESO_SALARIO_INFORMADO = 1  # valor ou faixa salarial descrita na vaga
+# Calibração de senioridade alinhada ao perfil real (Pleno em Python/IA,
+# Sistemas Embarcados e Telecom).
+_NIVEIS_SENIORIDADE_ALVO = {"Pleno", "Júnior"}
+_NIVEIS_SENIORIDADE_ACIMA_DO_ALVO = {"Sênior", "Especialista", "Liderança"}
 
-# Prioridade definida para o perfil: Estágio/Trainee e Júnior pontuam o teto de
-# senioridade (bônus). Pleno, Sênior, Especialista e Liderança pontuam negativo.
-_NIVEIS_SENIORIDADE_ALVO = {"Estágio/Trainee", "Júnior"}
-_NIVEIS_SENIORIDADE_ACIMA_DO_ALVO = {"Pleno", "Sênior", "Especialista", "Liderança"}
+_SITES_BICO = ("workana", "99freelas", "freelancer")
+_SITES_REMOTO_NATIVO = (
+    "workana", "99freelas", "freelancer", "we work remotely",
+    "remotive", "jobicy", "himalayas", "remoteok",
+)
+
+
+def _tem_moeda_forte(salario: str) -> bool:
+    if not salario:
+        return False
+    s = salario.upper()
+    return any(tok in s for tok in ("USD", "EUR", "GBP", "CAD", "CHF", "US$", "$", "€", "£"))
+
+
+def _pontos_frescor(publicado_em: str, antiga: bool) -> int:
+    if antiga:
+        return 0
+    texto = _normalizar(publicado_em)
+    if not texto:
+        return 8  # neutro quando a fonte não informa data
+    if any(t in texto for t in ("hoje", "ontem", "agora", "just", "new", "hora", "hour", "minuto", "minute", "0d", "1d")):
+        return 15
+    if "dia" in texto or "day" in texto:
+        m = re.search(r"(\d+)\s*(?:dia|day)", texto)
+        if m and int(m.group(1)) <= 3:
+            return 13
+        return 11
+    if "semana" in texto or "week" in texto:
+        return 7
+    return 9
 
 
 @dataclass
@@ -1016,44 +1090,30 @@ class Job:
     local: str
     link: str
     site: str
-    # Data anunciada pela FONTE (não a data em que o JobRadar achou a vaga —
-    # essa já existe em vagas_vistas.encontrada_em). Sem isso não dá pra
-    # medir latência real (quanto tempo entre a vaga ser publicada e o
-    # JobRadar notificar) nem priorizar vaga recente na notificação. Formato
-    # livre (string), porque cada site anuncia diferente — data absoluta
-    # ("11/08", "11 de agosto de 2026"), timestamp ISO (Trampos), ou texto
-    # relativo ("Há 4 meses", "Contratando agora"). Normalizar tudo pra um
-    # formato único exigiria parser por site (relativo→absoluto), fora do
-    # escopo agora — string crua já é suficiente pra exibir na notificação e
-    # é o que a fonte realmente disse. "" quando o site não expõe a data.
     publicado_em: str = ""
-    # Modalidade (Remoto/Híbrido/Presencial) como campo PRÓPRIO, preenchido
-    # pelo scraper na hora da extração. Antes vivia embutida dentro do texto
-    # de `local` (ex: "São Paulo - SP (Remoto)") e era redetectada por
-    # substring toda vez que combina_com() rodava — inclusive mais de uma
-    # vez pra mesma vaga, quando o pipeline internacional roda a mesma lista
-    # de vagas contra CIDADES_INTL e depois CIDADES_EUROPA_IBERICA. Detectar
-    # uma vez, na fonte, e guardar aqui elimina o retrabalho e mantém
-    # `local` só com informação de localização de verdade. Valores usados:
-    # "Remoto", "Híbrido", "Presencial", ou "" quando a fonte não expõe.
     modalidade: str = ""
     salario: str = ""
     tipo_contrato: str = ""
     escopo_indefinido: bool = False
+    modalidade_verificada: bool = False
+    categoria_oferta: str = ""  # "bico" | "permanente"
     relevancia: int = 0
     motivo: str = ""
 
     def __post_init__(self):
-        """Sobrepõe modalidade="Remoto" quando o TÍTULO contradiz (Híbrido/
-        Presencial) — ver _modalidade_pelo_titulo.
-        Também detecta contrato e remuneração caso não tenham sido preenchidos na extração.
-        """
-        modalidade_real = _modalidade_pelo_titulo(self.titulo)
-        if modalidade_real and self.modalidade == "Remoto":
+        """Normaliza modalidade contra título/local, detecta contrato/salário e
+        define categoria_oferta ('bico' vs 'permanente')."""
+        modalidade_real = _modalidade_pelo_texto(f"{self.titulo} {self.local}", incluir_padroes_extensos=False)
+        if modalidade_real and self.modalidade in ("Remoto", ""):
             self.modalidade = modalidade_real
+            self.modalidade_verificada = True
+
+        site_norm = _normalizar(self.site)
+        if self.modalidade == "Remoto" and any(s in site_norm for s in _SITES_REMOTO_NATIVO):
+            self.modalidade_verificada = True
 
         if not self.tipo_contrato:
-            if self.site.lower().startswith("workana"):
+            if any(s in site_norm for s in _SITES_BICO):
                 self.tipo_contrato = "Prestação de Serviços / Freelance"
             else:
                 contrato_detectado = extrair_tipo_contrato(f"{self.titulo} {self.local}")
@@ -1065,11 +1125,50 @@ class Job:
             if salario_detectado:
                 self.salario = salario_detectado
 
+        if not self.categoria_oferta:
+            self.categoria_oferta = "bico" if self.e_prestacao_servico else "permanente"
+
+    def aplicar_verificacao_detalhe(self, texto_detalhe: str, workplace_badge: str = "") -> None:
+        """Confirma ou corrige a modalidade usando o texto/badge da página de
+        detalhe da vaga (ex: LinkedIn jobPosting), além de extrair salário e
+        tipo de contrato quando ausentes no card."""
+        badge_norm = _normalizar(workplace_badge)
+        modalidade_detalhe = None
+        if badge_norm:
+            if any(t in badge_norm for t in ("hybrid", "hibrid", "hybride")):
+                modalidade_detalhe = "Híbrido"
+            elif any(t in badge_norm for t in ("on-site", "onsite", "on site", "presencial", "presentiel")):
+                modalidade_detalhe = "Presencial"
+            elif any(t in badge_norm for t in ("remote", "remoto", "teletrav")):
+                modalidade_detalhe = "Remoto"
+
+        if not modalidade_detalhe and texto_detalhe:
+            modalidade_detalhe = _modalidade_pelo_texto(texto_detalhe, incluir_padroes_extensos=True)
+
+        if modalidade_detalhe in ("Híbrido", "Presencial"):
+            self.modalidade = modalidade_detalhe
+            self.modalidade_verificada = True
+        elif self.modalidade == "Remoto" and (modalidade_detalhe == "Remoto" or texto_detalhe or badge_norm):
+            self.modalidade_verificada = True
+
+        if not self.tipo_contrato and texto_detalhe:
+            contrato_detectado = extrair_tipo_contrato(texto_detalhe)
+            if contrato_detectado:
+                self.tipo_contrato = contrato_detectado
+
+        if not self.salario and texto_detalhe:
+            salario_detectado = extrair_salario(texto_detalhe)
+            if salario_detectado:
+                self.salario = salario_detectado
+
+        if self.e_prestacao_servico:
+            self.categoria_oferta = "bico"
+
     @property
     def e_prestacao_servico(self) -> bool:
-        """True se for prestação de serviço, contractor, freelance, PJ, B2B ou projeto
-        ("contratado pra resolver um problema e ir embora")."""
-        if self.site.lower().startswith("workana"):
+        """True se for prestação de serviço, contractor, freelance, PJ, B2B ou projeto."""
+        site_norm = _normalizar(self.site)
+        if any(s in site_norm for s in _SITES_BICO):
             return True
         texto = f"{self.tipo_contrato} {self.titulo}".lower()
         texto_norm = _normalizar(texto)
@@ -1227,7 +1326,8 @@ class Job:
         )
 
         bate_ambiguo = any(
-            _normalizar(k) in titulo_norm for k in regras.keywords_ambiguo
+            _contem_termo(_normalizar(k), titulo_norm, aceitar_plural=True)
+            for k in regras.keywords_ambiguo
         ) and any(
             _contem_termo(_normalizar(q), titulo_norm, aceitar_plural=True)
             for q in regras.qualificadores_dados
@@ -1235,7 +1335,7 @@ class Job:
 
         # Espelho da regra acima: ferramenta no título só vale com cargo junto.
         bate_ferramenta = any(
-            _normalizar(f) in titulo_norm for f in regras.ferramentas_titulo
+            _contem_termo(_normalizar(f), titulo_norm) for f in regras.ferramentas_titulo
         ) and any(
             _contem_termo(_normalizar(q), titulo_norm, aceitar_plural=True)
             for q in regras.qualificadores_cargo
@@ -1243,47 +1343,11 @@ class Job:
 
         bate_keyword = bate_forte or bate_ambiguo or bate_ferramenta
 
-        # Antes: _e_remoto(local_norm), redetectando por substring dentro de
-        # `local` toda vez que combina_com() rodava (inclusive mais de uma
-        # vez pra mesma vaga, no pipeline internacional). Agora o scraper
-        # já classifica a modalidade uma vez, na extração, e aqui só se lê o
-        # campo — sem reparsear texto.
-        #
-        # "remote" (inglês) entra aqui também: CIDADES_INTL usa ["Remote",
-        # "Remoto"] pras duas grafias. Sem incluir "remote" nesse conjunto,
-        # ele caía no branch de cidade normal abaixo (bate_cidade por
-        # substring cru em local_norm) — que sempre batia, porque o texto de
-        # local de vaga remota internacional quase sempre contém a palavra
-        # "remote" literalmente. Isso ignorava completamente o campo
-        # modalidade E o filtro de mercado (escopo) logo abaixo: bastava o
-        # texto conter "remote" que passava, mesmo pra vaga só remota nos
-        # EUA. Tratando "remote" como flag de remoto (igual "remoto"), ele
-        # passa pelo mesmo caminho de bate_remoto/escopo que "remoto" já
-        # passava, em vez de furar o filtro por um atalho.
         quer_remoto = any(_normalizar(c) in _FLAGS_REMOTO for c in regras.cidades)
         bate_remoto = quer_remoto and _confirma_remoto(modalidade_norm, local_norm)
 
-        # Calculado uma vez só e reaproveitado nos dois gates abaixo
-        # (mercado aceito e idioma exigido) — os dois leem o mesmo escopo.
         escopos = self.escopo_remoto if bate_remoto else set()
 
-        # MEDIDO: "Remote — US only", "Remote — India", "Remote — Portugal" e
-        # "Remote — Brazil only" passavam todos igual, porque até aqui só
-        # importava SE era remoto, nunca PRA QUEM. Quando a config define
-        # mercados_remoto_aceitos, uma vaga remota com escopo geográfico
-        # explícito no texto só bate se PELO MENOS UM dos mercados
-        # declarados estiver na lista aceita — vaga remota SEM escopo
-        # declarado (texto não diz "US only" nem nada parecido) continua
-        # batendo normalmente, porque não tem base nenhuma pra rejeitar.
-        # None (default) mantém o comportamento de antes: aceita qualquer
-        # remoto, sem checar mercado.
-        #
-        # MEDIDO: "Remote - Brazil/LATAM" e "Remote - LATAM + Brazil"
-        # declaram DOIS mercados no mesmo texto — comparar só um valor
-        # (o que a extração antiga devolvia) descartava a vaga sempre que o
-        # valor sobrevivente não era o aceito, mesmo quando o outro mercado
-        # declarado era. Interseção de conjuntos em vez de igualdade de
-        # string: aprova se qualquer mercado declarado bater.
         if bate_remoto and regras.mercados_remoto_aceitos is not None:
             if escopos:
                 mercados_aceitos_norm = {_normalizar(m) for m in regras.mercados_remoto_aceitos}
@@ -1291,15 +1355,6 @@ class Job:
                 if not (escopos_norm & mercados_aceitos_norm):
                     bate_remoto = False
 
-        # MEDIDO: "Senior Data Analyst"/"Data Analyst" remoto, sem mercado
-        # declarado, passava sem nenhuma relação com espanhol/português —
-        # a exigência de idioma vivia só no termo de busca, nunca era
-        # reconferida aqui. Análogo a keywords_ambiguo: escopo que já é
-        # país hispanofalante/lusófono aceito É o sinal de idioma (não
-        # passa por aqui de novo — se bate_remoto sobreviveu ao gate
-        # acima com escopos não-vazio, é porque já bateu um mercado
-        # aceito). Só entra em jogo quando escopos está vazio (remoto sem
-        # mercado declarado nenhum) — aí exige idioma/mercado no título.
         idioma_bateu_titulo = regras.idiomas_exigidos is not None and any(
             _contem_termo(_normalizar(i), titulo_norm) for i in regras.idiomas_exigidos
         )
@@ -1314,8 +1369,20 @@ class Job:
             if _normalizar(c) not in _FLAGS_REMOTO
         )
 
+        # Segmentação explícita de modalidade por perfil: se modalidades_aceitas
+        # estiver definida, impede que modalidade não aceita (ex: Híbrido no
+        # Internacional) passe por match acidental em cidades.
+        modalidade_aceita = True
+        if regras.modalidades_aceitas is not None:
+            aceitas_norm = {_normalizar(m) for m in regras.modalidades_aceitas}
+            if _confirma_remoto(modalidade_norm, local_norm):
+                modalidade_efetiva = "remoto"
+            else:
+                modalidade_efetiva = modalidade_norm
+            modalidade_aceita = modalidade_efetiva in aceitas_norm
+
         return _Avaliacao(
-            aprovada=bate_keyword and bate_cidade,
+            aprovada=bate_keyword and bate_cidade and modalidade_aceita,
             bate_forte=bate_forte,
             bate_ambiguo=bate_ambiguo,
             bate_ferramenta=bate_ferramenta,
@@ -1325,71 +1392,106 @@ class Job:
             idioma_bateu_titulo=idioma_bateu_titulo,
         )
 
-    def pontuar_relevancia(self, regras: RegrasFiltro) -> int:
-        """Score (1 a 10 na prática, ver MEDIDO abaixo) pra ORDENAR vagas
-        que já passaram combina_com() — não filtra nada, não muda quantas
-        vagas notificam. Soma simples de pontos por sinal, sem aprendizado
-        de máquina (conjunto pequeno, conhecido — não precisa de modelo).
+    def _etiqueta_modalidade(self, av: _Avaliacao) -> str:
+        modalidade_norm = _normalizar(self.modalidade)
+        if av.bate_remoto or modalidade_norm in ("remoto", "remota"):
+            return "100% Remoto (Confirmado)" if self.modalidade_verificada else "Remoto (Não verificado)"
+        if modalidade_norm in ("hibrido", "hibrida"):
+            return "Híbrido"
+        if modalidade_norm == "presencial":
+            return "Presencial"
+        return "Modalidade não informada"
 
-        - Cargo no título: 3 se bateu keyword forte, 2 se bateu só o par
-          ambíguo+qualificador, 0 se só bateu por ferramenta (sem cargo
-          nenhum no título).
-        - Ferramenta no título (Power BI, SQL, Python...): 2.
-        - Senioridade: Júnior/Pleno (prioridade do usuário) = +2; título
-          sem nível classificável = +1 (não penaliza por falta de
-          informação); Sênior/Especialista/Liderança = -2 (MEDIDO: 25% da
-          base é essa faixa, contra 5,5% Júnior/Pleno — 0 ponto pros dois
-          grupos deixava "acima do alvo" empatado com "sem informação"; a
-          vaga continua notificando, só cai no ranking); Estágio/Trainee
-          = 0 (nem alvo nem o problema que motivou o deságio, volume
-          desprezível).
-        - Mercado: 2 quando não é remota (bate por cidade concreta — o
-          mercado É a cidade buscada) ou quando é remota com escopo batendo
-          um mercado aceito explicitamente; 1 quando é remota sem mercado
-          declarado no texto (aceita por padrão, sem confirmação).
-        - Idioma: 1 quando o perfil exige idioma E o título afirma isso
-          explicitamente (sinal direto, não só herdado do mercado); 0 caso
-          contrário.
+    def calcular_temperatura(self, regras: RegrasFiltro) -> TemperaturaOferta:
+        """Calcula o termômetro multidimensional da oferta (0 a 100):
+        - Técnico (0–40): aderência de cargo, ferramenta no título e senioridade
+        - Modalidade & Escopo (0–25): 100% Remoto Verificado > Remoto > Híbrido > Presencial
+        - Comercial & Bico (0–20): remuneração/moeda forte, prestação de serviços, idioma
+        - Frescor (0–15): quão recente é a publicação (vaga antiga limitada a Morna)
         """
         av = self._avaliar(regras)
 
         if av.bate_forte:
-            pontos_cargo = _PESO_CARGO_FORTE
+            pts_cargo = 25
         elif av.bate_ambiguo:
-            pontos_cargo = _PESO_CARGO_AMBIGUO
+            pts_cargo = 18
         else:
-            pontos_cargo = 0
-
-        pontos_ferramenta = _PESO_FERRAMENTA if av.bate_ferramenta else 0
+            pts_cargo = 10
+        pts_ferramenta = 8 if av.bate_ferramenta else 0
 
         nivel = self.senioridade
-        if nivel in _NIVEIS_SENIORIDADE_ALVO:
-            pontos_senioridade = _PESO_SENIORIDADE_ALVO
-        elif nivel in _NIVEIS_SENIORIDADE_ACIMA_DO_ALVO:
-            pontos_senioridade = _PESO_SENIORIDADE_ACIMA_DO_ALVO
+        if nivel == "Pleno":
+            pts_senioridade = 7
+        elif nivel == "Júnior":
+            pts_senioridade = 6
         elif nivel == "Não especificado" or nivel.startswith("Nível "):
-            pontos_senioridade = _PESO_SENIORIDADE_NEUTRA
+            pts_senioridade = 4
+        elif nivel == "Sênior":
+            pts_senioridade = 2
+        elif nivel == "Estágio/Trainee":
+            pts_senioridade = 1
         else:
-            pontos_senioridade = 0  # Estágio/Trainee — nem alvo nem acima, neutro-baixo
+            pts_senioridade = 0
+        tecnico = min(40, pts_cargo + pts_ferramenta + pts_senioridade)
 
-        if av.bate_remoto or av.mercado_confirmado or not av.bate_remoto:
-            pontos_mercado = _PESO_MERCADO
+        modalidade_norm = _normalizar(self.modalidade)
+        if av.bate_remoto:
+            if self.modalidade_verificada and av.mercado_confirmado:
+                pts_mod = 25
+            elif self.modalidade_verificada:
+                pts_mod = 22
+            elif av.mercado_confirmado:
+                pts_mod = 18
+            else:
+                pts_mod = 15
+        elif modalidade_norm in ("hibrido", "hibrida"):
+            pts_mod = 12
+        elif modalidade_norm == "presencial":
+            pts_mod = 8
         else:
-            pontos_mercado = _PESO_MERCADO_NAO_CONFIRMADO
+            pts_mod = 10
 
-        pontos_idioma = _PESO_IDIOMA if av.idioma_bateu_titulo else 0
-        pontos_prestacao = _PESO_PRESTACAO_SERVICO if self.e_prestacao_servico else 0
-        pontos_salario = _PESO_SALARIO_INFORMADO if bool(self.salario and self.salario.strip()) else 0
+        pts_comercial = 0
+        if self.salario and self.salario.strip():
+            pts_comercial += 12 if _tem_moeda_forte(self.salario) else 10
+        if self.e_prestacao_servico:
+            pts_comercial += 8
+        if av.idioma_bateu_titulo:
+            pts_comercial += 2
+        comercial = min(20, pts_comercial)
 
-        return (
-            pontos_cargo + pontos_ferramenta + pontos_senioridade
-            + pontos_mercado + pontos_idioma
-            + pontos_prestacao + pontos_salario
+        frescor = _pontos_frescor(self.publicado_em, self.publicacao_antiga)
+
+        score = min(100, tecnico + pts_mod + comercial + frescor)
+        if self.publicacao_antiga:
+            score = min(score, 67)
+
+        if score >= 85:
+            nivel_temp, emoji = "Fervida", "🔥"
+        elif score >= 68:
+            nivel_temp, emoji = "Quente", "☀️"
+        elif score >= 45:
+            nivel_temp, emoji = "Morna", "🌤️"
+        else:
+            nivel_temp, emoji = "Fria", "🧊"
+
+        return TemperaturaOferta(
+            score=score,
+            nivel=nivel_temp,
+            emoji=emoji,
+            tecnico=tecnico,
+            modalidade=pts_mod,
+            comercial=comercial,
+            frescor=frescor,
+            etiqueta_modalidade=self._etiqueta_modalidade(av),
         )
 
+    def pontuar_relevancia(self, regras: RegrasFiltro) -> int:
+        """Retorna a temperatura total da oferta (0 a 100)."""
+        return self.calcular_temperatura(regras).score
+
     def motivo_aprovacao(self, regras: RegrasFiltro) -> str:
-        """Qual sinal aprovou a vaga — só pra aparecer na notificação, não
-        influencia combina_com() nem pontuar_relevancia()."""
+        """Resumo dos sinais que aprovaram a vaga."""
         av = self._avaliar(regras)
         if av.bate_forte:
             motivo = "Cargo forte"
@@ -1397,10 +1499,8 @@ class Job:
             motivo = "Cargo ambíguo + qualificador"
         else:
             motivo = "Ferramenta + cargo"
-        if av.bate_remoto and not av.escopos and av.idioma_bateu_titulo:
-            motivo += " · idioma sem mercado"
-        if self.e_prestacao_servico:
-            motivo += " · Prestação de Serviços"
+        if self.categoria_oferta == "bico":
+            motivo += " · Bico/Projeto"
         if self.salario and self.salario.strip():
             motivo += " · Remuneração informada"
         return motivo

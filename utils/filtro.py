@@ -14,7 +14,9 @@ def filtrar_vagas(vagas: list[Job], regras: RegrasFiltro) -> tuple[list[Job], Co
     descartes_escopo: Counter = Counter()
     for v in vagas:
         if v.combina_com(regras):
-            v.relevancia = v.pontuar_relevancia(regras)
+            temp = v.calcular_temperatura(regras)
+            v.temperatura_detalhe = temp
+            v.relevancia = temp.score
             v.motivo = v.motivo_aprovacao(regras)
             aprovadas.append(v)
         else:
