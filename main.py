@@ -23,6 +23,7 @@ from database.database import (
     iniciar_db,
     ja_vista,
     marcar_digest_enviado,
+    obter_estatisticas_espera,
     obter_metadado,
     obter_top_vagas_ultimas_24h,
     obter_vagas_pendentes_digest,
@@ -92,6 +93,22 @@ def _proximo_bloco_termos(perfil: Perfil) -> list[str]:
     return bloco
 
 
+def _texto_resumo_espera_curto() -> str:
+    stats = obter_estatisticas_espera()
+    partes: list[str] = []
+    if stats["geral_amostras"] > 0 and stats["geral_media_dias"] is not None:
+        partes.append(
+            f"Espera média p/ aceite: ~{stats['geral_media_dias']:.1f} dia(s) (n={stats['geral_amostras']})"
+        )
+    if stats["pj_amostras"] > 0 and stats["pj_media_dias"] is not None:
+        partes.append(f"PJ/Startups: ~{stats['pj_media_dias']:.1f} dia(s) (n={stats['pj_amostras']})")
+    if stats["em_aberto_count"] > 0 and stats["em_aberto_media_dias"] is not None:
+        partes.append(
+            f"{stats['em_aberto_count']} candidatura(s) aguardando (~{stats['em_aberto_media_dias']:.1f} dia(s))"
+        )
+    return " · ".join(partes)
+
+
 def _enviar_heartbeat_diario(
     perfil: Perfil, total_novas: int, scrapers_com_problema: list[str], total_fontes: int
 ):
@@ -106,10 +123,13 @@ def _enviar_heartbeat_diario(
     else:
         status = "todas as fontes ok"
 
+    resumo_espera = _texto_resumo_espera_curto()
+    bloco_espera = f"\n⏱️ {resumo_espera}\n" if resumo_espera else "\n"
+
     enviar_mensagem(
         f"💓 <b>JobRadar {perfil.nome} ativo</b>\n\n"
         f"Confirmação diária: o ciclo rodou agora ({hora_brt}, {status}). "
-        f"{total_novas} vaga(s) nova(s) neste ciclo.\n\n"
+        f"{total_novas} vaga(s) nova(s) neste ciclo.{bloco_espera}\n"
         "Se essa mensagem parar de chegar, o workflow parou de rodar — "
         "não que faltou vaga."
     )
@@ -155,7 +175,12 @@ def _enviar_digest_24h():
         definir_metadado(chave, hoje_brt)
         return
 
-    if enviar_digest_24h(permanentes, bicos, titulo_periodo=titulo_periodo):
+    kwargs_digest = {"titulo_periodo": titulo_periodo}
+    resumo_espera = _texto_resumo_espera_curto()
+    if resumo_espera:
+        kwargs_digest["resumo_espera"] = resumo_espera
+
+    if enviar_digest_24h(permanentes, bicos, **kwargs_digest):
         definir_metadado(chave, hoje_brt)
         logger.info(
             f"[Digest 24h] {titulo_periodo} enviado: "

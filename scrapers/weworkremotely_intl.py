@@ -5,7 +5,7 @@ from urllib.parse import quote_plus
 
 from playwright.sync_api import sync_playwright
 
-from core.job import Job, extrair_data_publicacao
+from core.job import Job, detectar_restricao_pais_exclusiva, extrair_data_publicacao
 from core.logger import get_logger
 from scrapers.base import BaseScraper
 
@@ -96,7 +96,9 @@ class WeWorkRemotelyIntlScraper(BaseScraper):
                         continue
                     link = f"https://weworkremotely.com{link.split('?')[0]}"
 
-                    publicado_em = extrair_data_publicacao(card.inner_text())
+                    card_texto = card.inner_text()
+                    publicado_em = extrair_data_publicacao(card_texto)
+                    restricao = detectar_restricao_pais_exclusiva(card_texto)
 
                     vagas.append(Job(
                         titulo=titulo,
@@ -108,6 +110,7 @@ class WeWorkRemotelyIntlScraper(BaseScraper):
                         modalidade="Remoto",
                         escopo_indefinido=True,
                         modalidade_verificada=True,
+                        restricao_geografica=restricao,
                     ))
                 except Exception as e:
                     logger.warning(f"[WeWorkRemotely Intl] Erro ao processar card: {e}")

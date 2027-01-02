@@ -65,6 +65,8 @@ from scrapers.geekhunter import GeekHunterScraper
 from scrapers.gupy import GupyScraper
 from scrapers.linkedin import LinkedInScraper
 from scrapers.linkedin_intl import LinkedInIntlScraper
+from scrapers.programathor import ProgramathorScraper
+from scrapers.remotar import RemotarScraper
 from scrapers.weworkremotely_intl import WeWorkRemotelyIntlScraper
 from scrapers.workana import WorkanaScraper
 
@@ -162,12 +164,16 @@ _REGRAS_BR_IBERIA = RegrasFiltro(
 # até medir rendimento real.
 # Fontes produtivas no GitHub Actions (Indeed, Glassdoor, Solides e 99Jobs
 # desativados por bloqueio anti-bot/Cloudflare em datacenter ou 0 retorno em 5/5 runs).
+_TERMOS_REMOTAR_BR = ["python", "embedded", "c++", "firmware", "iot", "ia", "telecom", "pj"]
+
 _SCRAPERS_BR = [
     DefinicaoScraper(LinkedInScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(ProgramathorScraper, FREQUENCIA_ALTA),
+    DefinicaoScraper(RemotarScraper, FREQUENCIA_ALTA, termos_override=_TERMOS_REMOTAR_BR),
     DefinicaoScraper(WorkanaScraper, FREQUENCIA_ALTA),
     DefinicaoScraper(Freelas99Scraper, FREQUENCIA_ALTA),
     DefinicaoScraper(GupyScraper, FREQUENCIA_ALTA),
-    DefinicaoScraper(GeekHunterScraper, FREQUENCIA_BAIXA),
+    DefinicaoScraper(GeekHunterScraper, FREQUENCIA_ALTA),
 ]
 
 PERFIL_BR = Perfil(

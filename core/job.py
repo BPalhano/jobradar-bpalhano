@@ -651,6 +651,66 @@ def _mercados_correspondentes(candidato: str) -> set[str]:
     return {candidato}
 
 
+_PADROES_RESTRICAO_PAIS = [
+    (
+        re.compile(
+            r"(?<!\w)(?:us|usa|united states)\s+only(?!\w)"
+            r"|(?<!\w)only\s+(?:in|within|for|to)\s+(?:the\s+)?(?:us|usa|united states)(?!\w)"
+            r"|(?<!\w)(?:us|usa|united states)[\s-]+(?:based|residents?|citizens?)\s+only(?!\w)"
+            r"|(?<!\w)(?:us|usa|united states)\s+citizens?(?:\s+or\s+green\s+card)?(?!\w)"
+            r"|(?<!\w)w-?2\s+only(?!\w)"
+            r"|(?<!\w)(?:active\s+)?(?:secret|top\s+secret|security)\s+clearance(?!\w)"
+            r"|(?<!\w)ts/sci(?!\w)"
+        ),
+        "US only / Restrito aos EUA",
+    ),
+    (
+        re.compile(
+            r"(?<!\w)(?:must|required to|need to|candidates must)\s+"
+            r"(?:reside|be located|be based|live)\s+(?:in|within)\s+(?:the\s+)?"
+            r"(?:us|usa|united states|uk|united kingdom|canada|eu|europe|european union|germany|france|australia)(?!\w)"
+            r"|(?<!\w)(?:authorized|eligible)\s+to\s+work\s+in\s+(?:the\s+)?"
+            r"(?:us|usa|united states|uk|united kingdom|canada|eu|european union)(?!\w)"
+            r"|(?<!\w)(?:us|usa)\s+work\s+authorization\s+required(?!\w)"
+        ),
+        "Exige residência ou autorização local no exterior",
+    ),
+    (
+        re.compile(
+            r"(?<!\w)(?:uk|united kingdom|canada|eu|europe|european union|emea|australia|germany|france)\s+only(?!\w)"
+        ),
+        "Restrito a país/região estrangeira",
+    ),
+]
+
+_PADROES_ABERTURA_BR_OU_GLOBAL = re.compile(
+    r"(?<!\w)(?:brazil|brasil|latam|latin america|south america|worldwide|anywhere in the world|global remote|work from anywhere)(?!\w)"
+)
+
+
+def detectar_restricao_pais_exclusiva(texto: str, local_ou_escopos: str = "") -> str:
+    """Detecta bloqueio geográfico exclusivo para o exterior (ex: 'US only',
+    'must reside in the US', 'W2 only', 'security clearance', 'UK only').
+
+    Retorna descrição curta da restrição quando encontrada e não houver
+    abertura explícita para Brasil/LATAM; caso contrário retorna ''.
+    """
+    if not texto:
+        return ""
+    local_norm = _normalizar(local_ou_escopos).replace(".", "")
+    if local_norm and any(
+        k in local_norm for k in ("brazil", "brasil", "latam", "latin america", "south america", "worldwide", "anywhere")
+    ):
+        # Ainda assim, 'US only' explícito no próprio local ou título prevalece.
+        pass
+
+    texto_norm = _normalizar(texto).replace(".", "")
+    for padrao, motivo in _PADROES_RESTRICAO_PAIS:
+        if padrao.search(texto_norm):
+            return motivo
+    return ""
+
+
 def extrair_escopo_remoto(texto_local: str, modalidade: str = "") -> set[str]:
     """Deriva o(s) mercado(s) geográfico(s) de uma vaga remota a partir do
     texto de `local`, quando a fonte expõe isso ali (ex: "Remote — US
@@ -1047,8 +1107,8 @@ class _Avaliacao:
 
 
 # Calibração de senioridade alinhada ao perfil real (Pleno em Python/IA,
-# Sistemas Embarcados e Telecom).
-_NIVEIS_SENIORIDADE_ALVO = {"Pleno", "Júnior"}
+# Sistemas Embarcados e Telecom, PJ/CNPJ).
+_NIVEIS_SENIORIDADE_ALVO = {"Pleno"}
 _NIVEIS_SENIORIDADE_ACIMA_DO_ALVO = {"Sênior", "Especialista", "Liderança"}
 
 _SITES_BICO = ("workana", "99freelas", "freelancer")
@@ -1097,6 +1157,10 @@ class Job:
     escopo_indefinido: bool = False
     modalidade_verificada: bool = False
     categoria_oferta: str = ""  # "bico" | "permanente"
+    porte_empresa: str = ""  # ex: "Startup", "Pequena/média empresa"
+    senioridade_declarada: str = ""  # ex: "Pleno" quando o portal informa em badge separado
+    restricao_geografica: str = ""  # ex: "US only / Restrito aos EUA"
+    alcance_remoto_confirmado: str = ""  # ex: "Global" | "LATAM" | "Brasil" quando confirmado na descrição
     relevancia: int = 0
     motivo: str = ""
 
@@ -1125,13 +1189,18 @@ class Job:
             if salario_detectado:
                 self.salario = salario_detectado
 
+        if not self.restricao_geografica:
+            self.restricao_geografica = detectar_restricao_pais_exclusiva(
+                f"{self.titulo} {self.local}", self.local
+            )
+
         if not self.categoria_oferta:
             self.categoria_oferta = "bico" if self.e_prestacao_servico else "permanente"
 
     def aplicar_verificacao_detalhe(self, texto_detalhe: str, workplace_badge: str = "") -> None:
         """Confirma ou corrige a modalidade usando o texto/badge da página de
-        detalhe da vaga (ex: LinkedIn jobPosting), além de extrair salário e
-        tipo de contrato quando ausentes no card."""
+        detalhe da vaga (ex: LinkedIn jobPosting), além de extrair salário,
+        tipo de contrato e restrições geográficas (ex: 'US only') na descrição."""
         badge_norm = _normalizar(workplace_badge)
         modalidade_detalhe = None
         if badge_norm:
@@ -1160,6 +1229,18 @@ class Job:
             salario_detectado = extrair_salario(texto_detalhe)
             if salario_detectado:
                 self.salario = salario_detectado
+
+        if texto_detalhe:
+            if not self.restricao_geografica:
+                self.restricao_geografica = detectar_restricao_pais_exclusiva(texto_detalhe, self.local)
+            if not self.restricao_geografica and not self.alcance_remoto_confirmado:
+                det_norm = _normalizar(texto_detalhe)
+                if _contem_termo("brasil", det_norm) or _contem_termo("brazil", det_norm):
+                    self.alcance_remoto_confirmado = "Brasil"
+                elif _contem_termo("latam", det_norm) or _contem_termo("latin america", det_norm):
+                    self.alcance_remoto_confirmado = "LATAM"
+                elif _PADROES_ABERTURA_BR_OU_GLOBAL.search(det_norm):
+                    self.alcance_remoto_confirmado = "Global"
 
         if self.e_prestacao_servico:
             self.categoria_oferta = "bico"
@@ -1208,12 +1289,20 @@ class Job:
         return f"{_normalizar(self.empresa)}|{_normalizar(self.titulo)}"
 
     @property
+    def eh_startup(self) -> bool:
+        """True quando a vaga ou portal sinaliza ambiente de startup."""
+        texto = _normalizar(f"{self.porte_empresa} {self.empresa} {self.titulo}")
+        return _contem_termo("startup", texto, aceitar_plural=True)
+
+    @property
     def senioridade(self) -> str:
-        """Nível classificado a partir do título (Júnior/Pleno/Sênior/...).
+        """Nível classificado pelo badge do portal ou a partir do título.
 
         Isso é só informativo pra notificação — a vaga não é excluída por
         senioridade em nenhum momento do filtro.
         """
+        if self.senioridade_declarada:
+            return self.senioridade_declarada
         return _detectar_senioridade(self.titulo)
 
     @property
@@ -1306,6 +1395,22 @@ class Job:
         local_norm = _normalizar(self.local)
         modalidade_norm = _normalizar(self.modalidade)
 
+        # Se houver restrição geográfica exclusiva (ex: "US only", "W2 only",
+        # "must reside in US") e a vaga não confirmar Brasil/LATAM, barra na hora.
+        if self.restricao_geografica and regras.mercados_remoto_aceitos is not None:
+            escopos_loc = self.escopo_remoto
+            if not (escopos_loc & {"Brasil", "LATAM"}):
+                return _Avaliacao(
+                    aprovada=False,
+                    bate_forte=False,
+                    bate_ambiguo=False,
+                    bate_ferramenta=False,
+                    bate_remoto=False,
+                    escopos=escopos_loc,
+                    mercado_confirmado=False,
+                    idioma_bateu_titulo=False,
+                )
+
         # Se contiver qualquer palavra de exclusão no título (ex: suporte, vendas, comercial), rejeita na hora
         if regras.palavras_exclusao and any(
             _contem_termo(_normalizar(p), titulo_norm) for p in regras.palavras_exclusao
@@ -1392,10 +1497,29 @@ class Job:
             idioma_bateu_titulo=idioma_bateu_titulo,
         )
 
+    @property
+    def rotulo_alcance_remoto(self) -> str:
+        """Indica claramente o alcance geográfico de vagas remotas para o Telegram."""
+        escopos = self.escopo_remoto
+        if "Brasil" in escopos or self.alcance_remoto_confirmado == "Brasil":
+            return "🇧🇷 Brasil"
+        if "LATAM" in escopos or self.alcance_remoto_confirmado == "LATAM":
+            return "🌎 LATAM"
+        if self.alcance_remoto_confirmado == "Global" or (escopos & {"Worldwide", "Global", "Anywhere"}):
+            return "🌍 Global/Aberto"
+        if escopos:
+            paises = ", ".join(sorted(escopos))
+            return f"🌐 {paises} (confirmar PJ/BR)"
+        if _normalizar(self.local) in ("worldwide", "anywhere", "global", "remote", "remoto", "nao informado"):
+            return "🌍 Aberto (sem restrição declarada)"
+        return ""
+
     def _etiqueta_modalidade(self, av: _Avaliacao) -> str:
         modalidade_norm = _normalizar(self.modalidade)
         if av.bate_remoto or modalidade_norm in ("remoto", "remota"):
-            return "100% Remoto (Confirmado)" if self.modalidade_verificada else "Remoto (Não verificado)"
+            base = "100% Remoto (Confirmado)" if self.modalidade_verificada else "Remoto (Não verificado)"
+            alcance = self.rotulo_alcance_remoto
+            return f"{base} · {alcance}" if alcance else base
         if modalidade_norm in ("hibrido", "hibrida"):
             return "Híbrido"
         if modalidade_norm == "presencial":
@@ -1422,14 +1546,12 @@ class Job:
         nivel = self.senioridade
         if nivel == "Pleno":
             pts_senioridade = 7
-        elif nivel == "Júnior":
-            pts_senioridade = 6
         elif nivel == "Não especificado" or nivel.startswith("Nível "):
+            pts_senioridade = 5
+        elif nivel == "Júnior":
             pts_senioridade = 4
         elif nivel == "Sênior":
             pts_senioridade = 2
-        elif nivel == "Estágio/Trainee":
-            pts_senioridade = 1
         else:
             pts_senioridade = 0
         tecnico = min(40, pts_cargo + pts_ferramenta + pts_senioridade)
@@ -1501,6 +1623,8 @@ class Job:
             motivo = "Ferramenta + cargo"
         if self.categoria_oferta == "bico":
             motivo += " · Bico/Projeto"
+        if self.eh_startup:
+            motivo += " · Startup"
         if self.salario and self.salario.strip():
             motivo += " · Remuneração informada"
         return motivo

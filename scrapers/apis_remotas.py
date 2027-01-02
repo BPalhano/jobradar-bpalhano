@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from core.job import Job
+from core.job import Job, _normalizar
 from core.logger import get_logger
 from scrapers.base import BaseScraper
 
@@ -91,8 +91,10 @@ class RemotiveScraper(BaseScraper):
                 tipo_contrato=(item.get("job_type") or "").strip(),
             )
             desc = _limpar_html(item.get("description") or "")
-            if desc:
-                job.aplicar_verificacao_detalhe(desc, workplace_badge="Remote")
+            tags_txt = " ".join(str(t) for t in (item.get("tags") or []) if t)
+            detalhe = f"{desc} {tags_txt}".strip()
+            if detalhe:
+                job.aplicar_verificacao_detalhe(detalhe, workplace_badge="Remote")
             vagas.append(job)
 
         logger.info(f"[Remotive] {len(vagas)} vaga(s) encontrada(s) no total")
@@ -131,8 +133,10 @@ class ArbeitnowScraper(BaseScraper):
                 tipo_contrato=tipos,
             )
             desc = _limpar_html(item.get("description") or "")
-            if desc:
-                job.aplicar_verificacao_detalhe(desc)
+            tags_txt = " ".join(str(t) for t in (item.get("tags") or []) if t)
+            detalhe = f"{desc} {tags_txt}".strip()
+            if detalhe:
+                job.aplicar_verificacao_detalhe(detalhe)
             vagas.append(job)
 
         logger.info(f"[Arbeitnow] {len(vagas)} vaga(s) encontrada(s) no total")
@@ -194,8 +198,16 @@ class HimalayasScraper(BaseScraper):
             link = (item.get("applicationLink") or item.get("guid") or "").strip()
             if not titulo or not link:
                 continue
-            restricoes = item.get("locationRestrictions") or []
+            restricoes = [str(r).strip() for r in (item.get("locationRestrictions") or []) if str(r).strip()]
+            abertos_himalayas = {
+                "brazil", "brasil", "latam", "latin america", "south america",
+                "worldwide", "anywhere", "global",
+            }
             local = ", ".join(restricoes) if restricoes else "Worldwide"
+            restricao_geo = ""
+            if restricoes and not ({_normalizar(r) for r in restricoes} & abertos_himalayas):
+                # No Himalayas, locationRestrictions indica países exclusivos de residência.
+                restricao_geo = f"Restrito a {', '.join(restricoes[:3])}"
 
             min_s, max_s = item.get("minSalary"), item.get("maxSalary")
             moeda = item.get("currency") or "USD"
@@ -215,10 +227,15 @@ class HimalayasScraper(BaseScraper):
                 modalidade="Remoto",
                 salario=salario,
                 tipo_contrato=(item.get("employmentType") or "").strip(),
+                restricao_geografica=restricao_geo,
             )
             desc = _limpar_html(item.get("description") or item.get("excerpt") or "")
-            if desc:
-                job.aplicar_verificacao_detalhe(desc, workplace_badge="Remote")
+            cats_tags = " ".join(
+                str(x) for x in ((item.get("categories") or []) + (item.get("tags") or [])) if x
+            )
+            detalhe = f"{desc} {cats_tags}".strip()
+            if detalhe:
+                job.aplicar_verificacao_detalhe(detalhe, workplace_badge="Remote")
             vagas.append(job)
 
         logger.info(f"[Himalayas] {len(vagas)} vaga(s) encontrada(s) no total")
@@ -261,8 +278,10 @@ class RemoteOKScraper(BaseScraper):
                 salario=salario,
             )
             desc = _limpar_html(item.get("description") or "")
-            if desc:
-                job.aplicar_verificacao_detalhe(desc, workplace_badge="Remote")
+            tags_txt = " ".join(str(t) for t in (item.get("tags") or []) if t)
+            detalhe = f"{desc} {tags_txt}".strip()
+            if detalhe:
+                job.aplicar_verificacao_detalhe(detalhe, workplace_badge="Remote")
             vagas.append(job)
 
         logger.info(f"[RemoteOK] {len(vagas)} vaga(s) encontrada(s) no total")

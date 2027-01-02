@@ -49,17 +49,34 @@ KEYWORDS_CARGO_FORTE = [
     "IoT Engineer",
     "Python Developer",
     "Desenvolvedor Python",
+    "Desenvolvedor Back-end Python",
+    "Desenvolvedor Backend Python",
+    "Python Backend Developer",
     "AI Engineer",
     "Engenheiro de IA",
     "Machine Learning Engineer",
     "Tradutor Técnico",
     "Technical Translator",
-    # Estágio / Início de carreira em áreas correlatas
-    "Estágio em Sistemas Embarcados",
-    "Estágio em Telecomunicações",
-    "Estágio em Firmware",
-    "Estágio C++",
-    "Estágio em Engenharia",
+    # CNAEs 6204-0/00 (Consultoria), 6201-5/01 (Dev sob encomenda),
+    # 6209-1/00 (Sustentação técnica), 8599-6/04 (Treinamento técnico)
+    "Especialista em Sistemas Embarcados",
+    "Consultor de Sistemas Embarcados",
+    "Consultor de Telecomunicações",
+    "Consultor de Inteligência Artificial",
+    "Consultor Edge AI",
+    "Consultor IoT",
+    "AI Consultant",
+    "Engenheiro de Sustentação",
+    "Desenvolvedor de Sustentação",
+    "Instrutor de Python",
+    "Instrutor de IA",
+    "Instrutor de Sistemas Embarcados",
+    "Instrutor de IoT",
+    "Instrutor de Programação",
+    "Instrutor Técnico",
+    "Technical Trainer",
+    "AI Trainer",
+    "Mentor Técnico",
 ]
 
 # Cargo ambíguo: título que exige qualificador de tecnologia para confirmar o perfil.
@@ -75,6 +92,19 @@ KEYWORDS_CARGO_AMBIGUO = [
     "Engineer",
     "Pesquisador",
     "Researcher",
+    "Consultor",
+    "Consultora",
+    "Consultant",
+    "Instrutor",
+    "Instrutora",
+    "Instructor",
+    "Trainer",
+    "Mentor",
+    "Mentora",
+    "Professor",
+    "Professora",
+    "Sustentação",
+    "Manutenção",
 ]
 
 # Termo que precisa aparecer junto no título quando o cargo for ambíguo.
@@ -152,10 +182,6 @@ FERRAMENTAS_TITULO = [
 
 # Palavra de cargo que confirma que a vaga de ferramenta é de engenharia/dev.
 QUALIFICADORES_CARGO = [
-    "estagio",
-    "estagiario",
-    "intern",
-    "trainee",
     "desenvolvedor",
     "developer",
     "dev",
@@ -170,6 +196,11 @@ QUALIFICADORES_CARGO = [
     "especialista",
     "consultor",
     "consultant",
+    "instrutor",
+    "instructor",
+    "trainer",
+    "mentor",
+    "sustentacao",
     "architect",
     "arquiteto",
     "desenvolvimento",
@@ -187,9 +218,15 @@ QUALIFICADORES_CARGO = [
     "annotator",
 ]
 
-# Palavras que eliminam a vaga imediatamente (evita suporte operacional, vendas, etc.)
+# Palavras que eliminam a vaga imediatamente (evita suporte operacional, vendas, estágio, etc.)
 # Nota: "sdr" removido porque colide com Software Defined Radio (Telecom/RF).
 PALAVRAS_EXCLUSAO = [
+    "estagio",
+    "estagiario",
+    "estagiaria",
+    "intern",
+    "internship",
+    "trainee",
     "suporte",
     "helpdesk",
     "help desk",
@@ -250,9 +287,24 @@ TERMOS_CARGO_EXTRA = [
     "edge ai",
     "iot",
     "tinyml",
+    # Buscas focadas em PJ / Startups no Brasil / CNAEs
+    "desenvolvedor c++ pj",
+    "engenheiro embarcados pj",
+    "desenvolvedor firmware pj",
+    "desenvolvedor python pj",
+    "engenheiro ia pj",
+    "ai engineer pj",
+    "iot pj",
+    "startup python",
+    "startup embedded",
+    "startup ia",
+    "consultor ia",
+    "instrutor python",
 ]
 
-TERMOS_CARGO = sorted(set(k.lower() for k in KEYWORDS) | set(TERMOS_CARGO_EXTRA))
+# Usa apenas KEYWORDS_CARGO_FORTE + TERMOS_CARGO_EXTRA para não gastar ciclos com
+# termos genéricos soltos de KEYWORDS_CARGO_AMBIGUO (ex: "dev", "professor").
+TERMOS_CARGO = sorted(set(k.lower() for k in KEYWORDS_CARGO_FORTE) | set(TERMOS_CARGO_EXTRA))
 
 TERMOS_FERRAMENTA = [
     "c++",
@@ -267,7 +319,7 @@ TERMOS_FERRAMENTA = [
     "pytorch",
 ]
 
-TERMOS_BUSCA = TERMOS_CARGO + TERMOS_FERRAMENTA
+TERMOS_BUSCA = list(dict.fromkeys(TERMOS_CARGO + TERMOS_FERRAMENTA))
 
 TERMOS_POR_CICLO = 10
 

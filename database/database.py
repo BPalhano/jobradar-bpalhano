@@ -2,6 +2,7 @@
 import sqlite3
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from core.config import DB_PATH
 from core.job import _normalizar
@@ -162,6 +163,18 @@ def _garantir_colunas_oferta(conn):
     """)
 
 
+def _garantir_colunas_funil(conn):
+    """Migração leve para porte_empresa (Startup/PME) e timestamps de funil
+    (candidatada_em e aceita_em) para cálculo do tempo médio de espera até o aceite."""
+    colunas = [linha[1] for linha in conn.execute("PRAGMA table_info(vagas_vistas)")]
+    if "porte_empresa" not in colunas:
+        conn.execute("ALTER TABLE vagas_vistas ADD COLUMN porte_empresa TEXT")
+    if "candidatada_em" not in colunas:
+        conn.execute("ALTER TABLE vagas_vistas ADD COLUMN candidatada_em TEXT")
+    if "aceita_em" not in colunas:
+        conn.execute("ALTER TABLE vagas_vistas ADD COLUMN aceita_em TEXT")
+
+
 class BancoVazioSuspeito(RuntimeError):
     """jobs.db já existia em disco (tinha conteúdo) mas a tabela veio vazia
     depois de iniciar_db() — não é primeiro uso, é banco perdido/corrompido/
@@ -195,6 +208,7 @@ def iniciar_db():
         _garantir_coluna_situacao(conn)
         _garantir_coluna_feedback(conn)
         _garantir_colunas_oferta(conn)
+        _garantir_colunas_funil(conn)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vagas_digest_pendente "
             "ON vagas_vistas (perfil, digest_pendente)"
@@ -279,22 +293,187 @@ def salvar_vaga(job, perfil_chave: str = "", digest_pendente: bool = False, expl
         "bico" if getattr(job, "e_prestacao_servico", False) else "permanente"
     )
     mod_verificada = int(bool(getattr(job, "modalidade_verificada", False)))
+    porte = getattr(job, "porte_empresa", "") or ("Startup" if getattr(job, "eh_startup", False) else "")
     with _conectar() as conn:
         conn.execute(
             """
             INSERT OR IGNORE INTO vagas_vistas
                 (id, titulo, empresa, local, link, site, chave_secundaria, publicado_em,
                  modalidade, salario, tipo_contrato, relevancia, perfil, digest_pendente,
-                 exploratoria, situacao, categoria_oferta, modalidade_verificada)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 exploratoria, situacao, categoria_oferta, modalidade_verificada, porte_empresa)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job.id, job.titulo, job.empresa, job.local, job.link, job.site,
                 job.chave_secundaria, job.publicado_em, job.modalidade, job.salario,
                 job.tipo_contrato, job.relevancia, perfil_chave, int(digest_pendente),
-                int(exploratoria), "nova", categoria, mod_verificada,
+                int(exploratoria), "nova", categoria, mod_verificada, porte,
             ),
         )
+
+
+def _agora_iso_utc() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_data_utc(texto: str | None) -> datetime | None:
+    if not texto:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(texto).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def registrar_candidatura(id_ou_link: str, quando_iso: str | None = None) -> bool:
+    """Marca vaga como 'candidatei' e registra timestamp de candidatura se ainda não houver."""
+    agora = quando_iso or _agora_iso_utc()
+    with _conectar() as conn:
+        cur = conn.execute(
+            """
+            UPDATE vagas_vistas
+            SET situacao = 'candidatei',
+                candidatada_em = coalesce(candidatada_em, ?)
+            WHERE id = ? OR link = ?
+            """,
+            (agora, id_ou_link, id_ou_link),
+        )
+        return cur.rowcount > 0
+
+
+def registrar_aceite(id_ou_link: str, quando_iso: str | None = None) -> float | None:
+    """Marca vaga como 'aceite', grava timestamp e retorna os dias de espera medidos."""
+    agora = quando_iso or _agora_iso_utc()
+    dt_aceite = _parse_data_utc(agora) or datetime.now(timezone.utc)
+    with _conectar() as conn:
+        linha = conn.execute(
+            "SELECT id, candidatada_em, encontrada_em FROM vagas_vistas WHERE id = ? OR link = ? LIMIT 1",
+            (id_ou_link, id_ou_link),
+        ).fetchone()
+        if not linha:
+            return None
+
+        job_id, candidatada_em, encontrada_em = linha
+        inicio_str = candidatada_em or encontrada_em or agora
+        conn.execute(
+            """
+            UPDATE vagas_vistas
+            SET situacao = 'aceite',
+                candidatada_em = coalesce(candidatada_em, ?),
+                aceita_em = ?
+            WHERE id = ?
+            """,
+            (inicio_str, agora, job_id),
+        )
+
+    dt_inicio = _parse_data_utc(inicio_str)
+    if dt_inicio is None:
+        return 0.0
+    return max(0.0, (dt_aceite - dt_inicio).total_seconds() / 86400.0)
+
+
+def obter_estatisticas_espera(empresa: str | None = None) -> dict:
+    """Calcula o tempo médio real de espera (em dias) até o aceite da posição,
+    com segmentação geral, PJ/Startups, empresa específica e candidaturas em aberto."""
+    vazio = {
+        "geral_media_dias": None,
+        "geral_amostras": 0,
+        "pj_media_dias": None,
+        "pj_amostras": 0,
+        "empresa_media_dias": None,
+        "empresa_amostras": 0,
+        "em_aberto_media_dias": None,
+        "em_aberto_count": 0,
+        "por_empresa": [],
+    }
+    try:
+        with _conectar() as conn:
+            colunas = {linha[1] for linha in conn.execute("PRAGMA table_info(vagas_vistas)")}
+            if "aceita_em" not in colunas:
+                return vazio
+            aceitas = conn.execute(
+                """
+                SELECT empresa, categoria_oferta, tipo_contrato, porte_empresa,
+                       candidatada_em, encontrada_em, aceita_em
+                FROM vagas_vistas
+                WHERE aceita_em IS NOT NULL
+                """
+            ).fetchall()
+            abertas = conn.execute(
+                """
+                SELECT candidatada_em, encontrada_em
+                FROM vagas_vistas
+                WHERE situacao = 'candidatei' AND aceita_em IS NULL
+                """
+            ).fetchall()
+    except sqlite3.Error:
+        return vazio
+
+    empresa_alvo_norm = _normalizar(empresa or "")
+    empresa_alvo_valida = empresa_alvo_norm not in (
+        "", "nao informado", "confidencial", "empresa confidencial", "cliente workana", "cliente 99freelas"
+    )
+
+    dias_geral: list[float] = []
+    dias_pj: list[float] = []
+    dias_empresa: list[float] = []
+    agrupado_empresas: dict[str, tuple[str, list[float]]] = {}
+
+    for emp, cat, contrato, porte, cand_em, enc_em, ac_em in aceitas:
+        dt_ac = _parse_data_utc(ac_em)
+        dt_ini = _parse_data_utc(cand_em or enc_em)
+        if dt_ac is None or dt_ini is None:
+            continue
+        dias = max(0.0, (dt_ac - dt_ini).total_seconds() / 86400.0)
+        dias_geral.append(dias)
+
+        contrato_norm = _normalizar(contrato or "")
+        porte_norm = _normalizar(porte or "")
+        eh_pj_startup = (
+            cat == "bico"
+            or "pj" in contrato_norm
+            or "freelance" in contrato_norm
+            or "contractor" in contrato_norm
+            or "prestacao" in contrato_norm
+            or "startup" in porte_norm
+        )
+        if eh_pj_startup:
+            dias_pj.append(dias)
+
+        emp_norm = _normalizar(emp or "")
+        if emp_norm not in ("", "nao informado", "confidencial", "empresa confidencial"):
+            if emp_norm not in agrupado_empresas:
+                agrupado_empresas[emp_norm] = (emp, [])
+            agrupado_empresas[emp_norm][1].append(dias)
+            if empresa_alvo_valida and emp_norm == empresa_alvo_norm:
+                dias_empresa.append(dias)
+
+    agora = datetime.now(timezone.utc)
+    dias_abertas: list[float] = []
+    for cand_em, enc_em in abertas:
+        dt_ini = _parse_data_utc(cand_em or enc_em)
+        if dt_ini is not None:
+            dias_abertas.append(max(0.0, (agora - dt_ini).total_seconds() / 86400.0))
+
+    por_empresa = sorted(
+        [(nome, sum(vals) / len(vals), len(vals)) for nome, vals in agrupado_empresas.values()],
+        key=lambda item: (-item[2], item[1]),
+    )[:5]
+
+    return {
+        "geral_media_dias": (sum(dias_geral) / len(dias_geral)) if dias_geral else None,
+        "geral_amostras": len(dias_geral),
+        "pj_media_dias": (sum(dias_pj) / len(dias_pj)) if dias_pj else None,
+        "pj_amostras": len(dias_pj),
+        "empresa_media_dias": (sum(dias_empresa) / len(dias_empresa)) if dias_empresa else None,
+        "empresa_amostras": len(dias_empresa),
+        "em_aberto_media_dias": (sum(dias_abertas) / len(dias_abertas)) if dias_abertas else None,
+        "em_aberto_count": len(dias_abertas),
+        "por_empresa": por_empresa,
+    }
 
 
 def definir_situacao(id_ou_link: str, situacao: str):
